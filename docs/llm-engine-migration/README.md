@@ -200,6 +200,7 @@ Cloud Run on every push to `main`. Production only changes when a phase is merge
 |------|-----|----------|
 | Dev | `npm run build && npm run dev` (backend on :8001), then `cd frontend && npm run dev`, then open http://localhost:5173 | B, C, E, F, H |
 | Docker | `docker compose up --build`, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
+| CI | the `docker-smoke` check on every PR builds the image and boots it (`/health`, Node v22) | every PR, and a backstop for A, D, G |
 | CLI | `npm run cli -- --symbols AAPL NVDA --format markdown` | B, E, H, and the step 11 comparison |
 
 **Data:** the local `.env` points at a hosted Supabase Postgres. If that is the same database production uses,
@@ -208,7 +209,7 @@ test analyses get saved into real history. Analyses and history are stored per u
 
 ### Checkpoint test lists
 
-- **A: Node 22.** Build and run the Docker image locally. Sign in, open the watchlist, news, history and chat pages, and run one analysis. Everything behaves as before.
+- **A: Node 22.** Build and run the Docker image locally. Sign in, open the watchlist, news, history and chat pages, and run one analysis. Everything behaves as before. `docker compose exec app node -v` prints `v22.x`, and the `docker-smoke` check is green on the PR.
 - **B: Analysis on the engine.**
   - Run one analysis from the web app and one from the CLI (`npm run cli -- --symbols AAPL NVDA --format markdown`).
   - Check the report looks the same as before.
@@ -218,7 +219,7 @@ test analyses get saved into real history. Analyses and history are stored per u
   - Ask a question that needs a tool (e.g. "what's the latest news on NVDA?").
   - Check that the tool indicator appears, the answer streams in smoothly, and the past-analysis context is used.
   - Confirm the friendly error still shows with a bad key.
-- **D: End of Phase 1.** Full pass: watchlist add/remove, analysis (web + CLI), history, chat, news, quick facts, search, then a Docker build. This is a good point to merge to `main` and deploy.
+- **D: End of Phase 1.** Full pass: watchlist add/remove, analysis (web + CLI), history, chat, news, quick facts, search, then a Docker build, and the `docker-smoke` check is green on the PR. This is a good point to merge to `main` and deploy.
 - **E: Analysis with in-process tools.**
   - Same checks as B.
   - The analysis should start faster.
@@ -227,7 +228,7 @@ test analyses get saved into real history. Analyses and history are stored per u
   - Same checks as C.
   - Chat replies should start faster.
   - Sign in as two different users and confirm each chat only sees that user's own analysis history.
-- **G: End of Phase 2.** Same full pass as D. Also run one MCP server by hand (`node packages/server/dist/servers/news-server.js`) to confirm it still starts. This is a good point to merge and deploy.
+- **G: End of Phase 2.** Same full pass as D. Also run one MCP server by hand (`node packages/server/dist/servers/news-server.js`) to confirm it still starts, and the `docker-smoke` check is green on the PR. This is a good point to merge and deploy.
 - **H: Code mode added.**
   - With `ANALYSIS_CODE_MODE` unset, analysis behaves exactly as at checkpoint E.
   - Set it to `true` and run one analysis. Check the report and snapshot look right.

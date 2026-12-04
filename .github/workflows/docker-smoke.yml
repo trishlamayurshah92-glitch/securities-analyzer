@@ -1,0 +1,55 @@
+name: Docker smoke test
+
+# Builds the production image and checks it boots. Never deploys, uses no secrets.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t smoke .
+
+      - name: Start container with dummy config
+        run: |
+          docker run -d --name app -p 8001:8001 \
+            -e DATABASE_URL=postgresql://u:p@localhost:5432/db \
+            -e SUPABASE_URL=https://example.supabase.co \
+            -e SUPABASE_PUBLISHABLE_KEY=dummy \
+            -e GEMINI_API_KEY=dummy \
+            -e FINNHUB_API_KEY=dummy \
+            -e MODEL=gemini-2.5-flash \
+            smoke
+
+      - name: Wait for /health
+        run: |
+          for i in $(seq 1 30); do
+            body=$(curl -fsS http://localhost:8001/health 2>/dev/null || true)
+            if [ "$body" = '{"status":"ok"}' ]; then
+              echo "healthy after $((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "app did not become healthy within 60s"
+          exit 1
+
+      - name: Check Node version is 22
+        run: |
+          version=$(docker exec app node -v)
+          echo "node $version"
+          case "$version" in
+            v22.*) ;;
+            *) echo "expected Node v22.x"; exit 1 ;;
+          esac
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs app || true
