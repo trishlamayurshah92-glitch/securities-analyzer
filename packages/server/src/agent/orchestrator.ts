@@ -7,7 +7,7 @@ import { MCPClientManager } from './mcp-client.js';
 import { SYSTEM_PROMPT } from './prompts.js';
 import { SUBMIT_STOCK_ANALYSIS_TOOL } from './tool-schemas.js';
 import { StructuredStockAnalysisV1Schema } from '@stockwatch/shared';
-import { ToolLoopError, AnalysisTimeoutError, ConfigError } from '../lib/errors.js';
+import { ToolLoopError, AnalysisTimeoutError, ConfigError, classifyProviderError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 
 const MAX_TOOL_ITERATIONS = 30;
@@ -120,10 +120,19 @@ export class StockAnalysisOrchestrator {
 
   async analyzeWatchlist(watchlist: Array<{ symbol: string }>): Promise<{ report: string; structuredPayloads: Map<string, unknown> }> {
     this.structuredPayloads.clear();
-    if (isOpenAIModel(this.model)) {
-      return this.runOpenAILoop(watchlist);
+    try {
+      if (isOpenAIModel(this.model)) {
+        return await this.runOpenAILoop(watchlist);
+      }
+      return await this.runAnthropicLoop(watchlist);
+    } catch (e) {
+      const providerError = classifyProviderError(e);
+      if (providerError) {
+        logger.error('llm_provider_error', { model: this.model, code: providerError.code, upstream_status: providerError.upstreamStatus, error: String(e) });
+        throw providerError;
+      }
+      throw e;
     }
-    return this.runAnthropicLoop(watchlist);
   }
 
   private async runAnthropicLoop(watchlist: Array<{ symbol: string }>): Promise<{ report: string; structuredPayloads: Map<string, unknown> }> {

@@ -255,7 +255,8 @@ export async function searchHistory(
       week_52_low: row.week52Low != null ? Number(row.week52Low) : null,
       dividend_yield: row.dividendYield != null ? Number(row.dividendYield) : null,
     }));
-  } catch {
+  } catch (e) {
+    console.error(`[vector-store] searchHistory failed for ${symbol}:`, e);
     return [];
   }
 }

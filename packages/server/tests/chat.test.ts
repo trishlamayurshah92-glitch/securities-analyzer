@@ -467,6 +467,17 @@ describe('POST /api/chat — error handling (no stall guarantee)', () => {
     expect(events.some((e) => e.type === 'error')).toBe(true);
   });
 
+  it('sends a friendly message (not the raw error) when the provider is out of credits', async () => {
+    process.env.MODEL = 'gpt-4o';
+    mockOpenAICreate.mockRejectedValue(Object.assign(new Error('402 status code (no body)'), { status: 402 }));
+
+    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
+    const errorEvent = parseSSE(res.text).find((e) => e.type === 'error');
+
+    expect(errorEvent?.message).toContain('out of credits');
+    expect(errorEvent?.message).not.toContain('402 status code');
+  });
+
   it('sends error event when getMCPManager rejects — stream does not hang', async () => {
     process.env.MODEL = 'gpt-4o';
     mockGetMCPManager.mockRejectedValue(new Error('MCP servers unavailable'));

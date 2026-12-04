@@ -7,6 +7,8 @@ import {
   ConfigError,
   NotFoundError,
   ValidationError,
+  LLMProviderError,
+  classifyProviderError,
 } from '../src/lib/errors.js';
 
 describe('Error classes', () => {
@@ -67,5 +69,51 @@ describe('Error classes', () => {
   it('error message is preserved', () => {
     const err = new NotFoundError('my message');
     expect(err.message).toBe('my message');
+  });
+});
+
+describe('classifyProviderError', () => {
+  const apiError = (status: number, message = `${status} status code (no body)`) =>
+    Object.assign(new Error(message), { status });
+
+  it('maps OpenAI-compatible 402 (Gemini credits depleted) to LLM_QUOTA_EXCEEDED', () => {
+    const err = classifyProviderError(apiError(402));
+    expect(err).toBeInstanceOf(LLMProviderError);
+    expect(err?.code).toBe('LLM_QUOTA_EXCEEDED');
+    expect(err?.statusCode).toBe(503);
+    expect(err?.upstreamStatus).toBe(402);
+  });
+
+  it('reads the status from Google SDK messages that have no status field', () => {
+    const err = classifyProviderError(new Error(
+      '[GoogleGenerativeAI Error]: Error fetching from https://...: [402 Payment Required] Your prepayment credits are depleted.',
+    ));
+    expect(err?.code).toBe('LLM_QUOTA_EXCEEDED');
+  });
+
+  it('treats a 429 mentioning quota as quota exhaustion', () => {
+    expect(classifyProviderError(apiError(429, 'You exceeded your current quota'))?.code).toBe('LLM_QUOTA_EXCEEDED');
+  });
+
+  it('treats a plain 429 as rate limiting', () => {
+    const err = classifyProviderError(apiError(429, 'Too many requests'));
+    expect(err?.code).toBe('LLM_RATE_LIMITED');
+    expect(err?.statusCode).toBe(429);
+  });
+
+  it('maps 401/403 to LLM_AUTH', () => {
+    expect(classifyProviderError(apiError(401))?.code).toBe('LLM_AUTH');
+    expect(classifyProviderError(apiError(403))?.code).toBe('LLM_AUTH');
+  });
+
+  it('maps 5xx and network failures to LLM_UNAVAILABLE', () => {
+    expect(classifyProviderError(apiError(500))?.code).toBe('LLM_UNAVAILABLE');
+    expect(classifyProviderError(new TypeError('fetch failed'))?.code).toBe('LLM_UNAVAILABLE');
+  });
+
+  it('returns null for app errors and unrelated errors', () => {
+    expect(classifyProviderError(new ToolLoopError('loop'))).toBeNull();
+    expect(classifyProviderError(new Error('Cannot read properties of undefined'))).toBeNull();
+    expect(classifyProviderError(apiError(400))).toBeNull();
   });
 });
