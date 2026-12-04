@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createSubmitStockAnalysisTool } from '../src/agent/tool-schemas.js';
+import { logger } from '../src/lib/logger.js';
 
 const execOpts = { toolCallId: 't1', messages: [] } as any;
 
@@ -49,5 +50,22 @@ describe('createSubmitStockAnalysisTool', () => {
     expect(submit.description).toContain('Submit structured analysis data for one stock.');
     const schema = (submit.inputSchema as { jsonSchema: { properties: Record<string, unknown> } }).jsonSchema;
     expect(Object.keys(schema.properties)).toContain('completenessScore');
+  });
+
+  it('logs structured_analysis_captured for a valid payload', async () => {
+    const info = vi.spyOn(logger, 'info');
+    await createSubmitStockAnalysisTool(() => {}).execute!(validPayload, execOpts);
+    expect(info).toHaveBeenCalledWith('structured_analysis_captured', { symbol: 'aapl' });
+    info.mockRestore();
+  });
+
+  it('logs structured_analysis_invalid with the validation issues', async () => {
+    const warn = vi.spyOn(logger, 'warn');
+    await createSubmitStockAnalysisTool(() => {}).execute!({ symbol: 'AAPL', schemaVersion: 99 }, execOpts);
+    expect(warn).toHaveBeenCalledWith(
+      'structured_analysis_invalid',
+      expect.objectContaining({ symbol: 'AAPL', issues: expect.any(Array) }),
+    );
+    warn.mockRestore();
   });
 });
