@@ -117,3 +117,45 @@ describe('classifyProviderError', () => {
     expect(classifyProviderError(apiError(400))).toBeNull();
   });
 });
+
+describe('classifyProviderError with AI SDK errors', () => {
+  const apiErr = (statusCode: number, message = 'x') => ({ name: 'AI_APICallError', statusCode, message });
+
+  it('402 statusCode → LLM_QUOTA_EXCEEDED', () => {
+    expect(classifyProviderError(apiErr(402))?.code).toBe('LLM_QUOTA_EXCEEDED');
+  });
+
+  it('429 statusCode with quota message → LLM_QUOTA_EXCEEDED', () => {
+    expect(classifyProviderError(apiErr(429, 'RESOURCE_EXHAUSTED: quota'))?.code).toBe('LLM_QUOTA_EXCEEDED');
+  });
+
+  it('429 statusCode → LLM_RATE_LIMITED', () => {
+    expect(classifyProviderError(apiErr(429))?.code).toBe('LLM_RATE_LIMITED');
+  });
+
+  it('401 statusCode → LLM_AUTH', () => {
+    expect(classifyProviderError(apiErr(401))?.code).toBe('LLM_AUTH');
+  });
+
+  it('503 statusCode → LLM_UNAVAILABLE, upstreamStatus kept', () => {
+    const r = classifyProviderError(apiErr(503));
+    expect(r?.code).toBe('LLM_UNAVAILABLE');
+    expect(r?.upstreamStatus).toBe(503);
+  });
+
+  it('RetryError wrapping a 429 → LLM_RATE_LIMITED', () => {
+    expect(
+      classifyProviderError({ name: 'AI_RetryError', message: 'Failed after 3 attempts', lastError: apiErr(429) })?.code,
+    ).toBe('LLM_RATE_LIMITED');
+  });
+
+  it('error whose cause is a 402 → LLM_QUOTA_EXCEEDED', () => {
+    expect(classifyProviderError({ message: 'wrapped', cause: apiErr(402) })?.code).toBe('LLM_QUOTA_EXCEEDED');
+  });
+
+  it('timeout DOMException is not a provider error', () => {
+    expect(
+      classifyProviderError(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+    ).toBeNull();
+  });
+});

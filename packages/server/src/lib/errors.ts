@@ -37,15 +37,33 @@ export class LLMProviderError extends AppError {
 
 const QUOTA_PATTERN = /quota|credit|billing|payment required|insufficient_quota|resource_exhausted/i;
 
+const MAX_UNWRAP_DEPTH = 3;
+
 /**
- * Maps an error thrown by an LLM/embedding SDK (OpenAI, Anthropic, Google) to a
+ * Maps an error thrown by an LLM/embedding SDK (OpenAI, Anthropic, Google, Vercel AI SDK) to a
  * user-facing LLMProviderError. Returns null for anything that isn't a provider failure.
+ * AI SDK errors carry the HTTP status as `statusCode`, and may be wrapped in a RetryError
+ * (`lastError`) or another error's `cause`, so those are unwrapped too.
  */
 export function classifyProviderError(e: unknown): LLMProviderError | null {
+  return classifyUnwrapping(e, 0);
+}
+
+function classifyUnwrapping(e: unknown, depth: number): LLMProviderError | null {
   if (e instanceof AppError) return null;
-  const err = e as { status?: unknown; message?: unknown; code?: unknown };
+  const direct = classifySingleError(e);
+  if (direct || depth >= MAX_UNWRAP_DEPTH) return direct;
+  const wrapper = e as { lastError?: unknown; cause?: unknown } | null;
+  if (wrapper?.lastError !== undefined) return classifyUnwrapping(wrapper.lastError, depth + 1);
+  if (wrapper?.cause !== undefined) return classifyUnwrapping(wrapper.cause, depth + 1);
+  return null;
+}
+
+function classifySingleError(e: unknown): LLMProviderError | null {
+  const err = e as { status?: unknown; statusCode?: unknown; message?: unknown; code?: unknown };
   const message = typeof err?.message === 'string' ? err.message : '';
-  let status = typeof err?.status === 'number' ? err.status : undefined;
+  const rawStatus = err?.status ?? err?.statusCode;
+  let status = typeof rawStatus === 'number' ? rawStatus : undefined;
   // Google's SDK puts the status only in the message, e.g. "[402 Payment Required]"
   if (status === undefined) {
     const m = message.match(/\[(\d{3})[ \]]/);
