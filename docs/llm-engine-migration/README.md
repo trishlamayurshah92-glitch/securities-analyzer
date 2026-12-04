@@ -199,7 +199,7 @@ Cloud Run on every push to `main`. Production only changes when a phase is merge
 | Mode | How | Used for |
 |------|-----|----------|
 | Dev | `npm run build && npm run dev` (backend on :8001), then `cd frontend && npm run dev`, then open http://localhost:5173 | B, C, E, F, H |
-| Docker | `docker compose --env-file frontend/.env up --build`, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
+| Docker | `docker compose up --build`, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
 | CI | the `docker-smoke` check on every PR builds the image and boots it (`/health`, Node v22) | every PR, and a backstop for A, D, G |
 | CLI | `npm run cli -- --symbols AAPL NVDA --format markdown` | B, E, H, and the step 11 comparison |
 
@@ -209,7 +209,7 @@ test analyses get saved into real history. Analyses and history are stored per u
 
 ### Checkpoint test lists
 
-- **A: Node 22.** Build and run the Docker image locally. Sign in, open the watchlist, news, history and chat pages, and run one analysis. Everything behaves as before. `docker compose --env-file frontend/.env exec app node -v` prints `v22.x`, and the `docker-smoke` check is green on the PR.
+- **A: Node 22.** Build and run the Docker image locally. Sign in, open the watchlist, news, history and chat pages, and run one analysis. Everything behaves as before. `docker compose exec app node -v` prints `v22.x`, and the `docker-smoke` check is green on the PR.
 - **B: Analysis on the engine.**
   - Run one analysis from the web app and one from the CLI (`npm run cli -- --symbols AAPL NVDA --format markdown`).
   - Check the report looks the same as before.

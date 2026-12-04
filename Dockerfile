@@ -2,11 +2,10 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 
-# Accept VITE vars as build args so Vite bakes them into the frontend bundle
+# Optional build args that Vite bakes into the frontend bundle (deploy.yml passes them).
+# When they are not passed (local `docker compose up --build`), the build falls back to frontend/.env.
 ARG VITE_SUPABASE_URL
 ARG VITE_SUPABASE_PUBLISHABLE_KEY
-ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL
-ENV VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY
 
 # Copy manifests first so npm ci is cached independently of source changes
 COPY package.json package-lock.json* ./
@@ -24,7 +23,11 @@ COPY frontend/ frontend/
 # Build shared first, then server (server's tsc -b depends on shared dist)
 RUN npm run build -w @stockwatch/shared
 RUN npm run build -w @stockwatch/server
-RUN cd frontend && npm run build
+# An empty build arg would override frontend/.env in Vite, so drop empty ones before building.
+RUN cd frontend && \
+    if [ -z "$VITE_SUPABASE_URL" ]; then unset VITE_SUPABASE_URL; fi && \
+    if [ -z "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then unset VITE_SUPABASE_PUBLISHABLE_KEY; fi && \
+    npm run build
 
 # Stage 2: Production
 FROM node:22-alpine

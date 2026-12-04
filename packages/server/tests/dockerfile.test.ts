@@ -24,6 +24,13 @@ describe('Dockerfile', () => {
     expect(pkg.engines?.node).toBe('>=22');
   });
 
+  it('does not let empty VITE build args override frontend/.env', () => {
+    // An `ENV VITE_X=$VITE_X` line sets the var to "" when no build arg is given,
+    // and Vite then prefers that empty value over frontend/.env (blank page locally).
+    const content = readFileSync(dockerfilePath, 'utf-8');
+    expect(content).not.toMatch(/^ENV VITE_/m);
+  });
+
   it('copies workspace packages', () => {
     const content = readFileSync(dockerfilePath, 'utf-8');
     expect(content).toContain('packages/shared');
