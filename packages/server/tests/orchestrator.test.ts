@@ -178,6 +178,30 @@ describe('StockAnalysisOrchestrator', () => {
     });
   });
 
+  describe('LLM provider failures', () => {
+    it('turns a 402 from the OpenAI-compatible endpoint into LLM_QUOTA_EXCEEDED', async () => {
+      const mockCreate = vi.fn().mockRejectedValue(
+        Object.assign(new Error('402 status code (no body)'), { status: 402 }),
+      );
+      const mockClient = { chat: { completions: { create: mockCreate } } } as unknown as OpenAI;
+      const orchestrator = new StockAnalysisOrchestrator({ client: mockClient, model: 'gemini-2.5-flash' });
+
+      await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toMatchObject({
+        code: 'LLM_QUOTA_EXCEEDED',
+        statusCode: 503,
+      });
+    });
+
+    it('rethrows non-provider errors unchanged', async () => {
+      const original = new Error('something else broke');
+      const mockCreate = vi.fn().mockRejectedValue(original);
+      const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
+      const orchestrator = new StockAnalysisOrchestrator({ client: mockClient, model: 'claude-sonnet-4-20250514' });
+
+      await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toBe(original);
+    });
+  });
+
   describe('cleanup', () => {
     it('delegates to MCPClientManager', async () => {
       const orchestrator = new StockAnalysisOrchestrator({ model: 'gpt-4o-mini' });

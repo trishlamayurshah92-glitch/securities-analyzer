@@ -7,6 +7,8 @@ import type { RagContextBlock } from '../../agent/chat-prompts.js';
 import { prisma } from '../../lib/db.js';
 import { searchHistoryBroadQuery } from '../../lib/vector-store.js';
 import type { MCPClientManager } from '../../agent/mcp-client.js';
+import { classifyProviderError } from '../../lib/errors.js';
+import { logger } from '../../lib/logger.js';
 
 export const chatRouter = Router();
 
@@ -214,7 +216,12 @@ chatRouter.post('/', asyncHandler(async (req: any, res: any) => {
 
     sendEvent(res, { type: 'done' });
   } catch (e) {
-    sendEvent(res, { type: 'error', message: String(e) });
+    const providerError = classifyProviderError(e);
+    logger.error('chat_failed', { code: providerError?.code ?? 'INTERNAL', error: String(e) });
+    sendEvent(res, {
+      type: 'error',
+      message: providerError?.message ?? 'Chat failed due to an unexpected server error.',
+    });
   } finally {
     res.end();
     await mcpManager?.cleanup();

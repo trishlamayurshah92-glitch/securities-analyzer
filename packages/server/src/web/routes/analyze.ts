@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { AnalysisService } from '../../services/analysis-service.js';
 import { AppError } from '../../lib/errors.js';
+import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/db.js';
 import type { AuthRequest } from '../middleware/auth.js';
 
@@ -37,7 +38,8 @@ analyzeRouter.post('/', asyncHandler(async (req: any, res: any) => {
     if (e instanceof AppError) {
       res.status(e.statusCode).json({ code: e.code, detail: e.message });
     } else {
-      res.status(500).json({ code: 'INTERNAL', detail: String(e) });
+      logger.error('analyze_failed', { error: String(e) });
+      res.status(500).json({ code: 'INTERNAL', detail: 'Analysis failed due to an unexpected server error.' });
     }
   }
 }));
