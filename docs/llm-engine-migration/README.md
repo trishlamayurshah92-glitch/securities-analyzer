@@ -199,9 +199,19 @@ Cloud Run on every push to `main`. Production only changes when a phase is merge
 | Mode | How | Used for |
 |------|-----|----------|
 | Dev | `npm run build && npm run dev` (backend on :8001), then `cd frontend && npm run dev`, then open http://localhost:5173 | B, C, E, F, H |
-| Docker | `docker compose up --build`, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
+| Docker | see "Running Docker locally" below, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
 | CI | the `docker-smoke` check on every PR builds the image and boots it (`/health`, Node v22) | every PR, and a backstop for A, D, G |
 | CLI | `npm run cli -- --symbols AAPL NVDA --format markdown` | B, E, H, and the step 11 comparison |
+
+**Running Docker locally.** The frontend's Supabase settings are baked in at build time and must be passed as build args, as `deploy.yml` does. In PowerShell, from the repo root:
+
+```powershell
+Get-Content frontend/.env | ForEach-Object { if ($_ -match '^(VITE_[A-Z_]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2].Trim('"') } }
+docker compose build --build-arg VITE_SUPABASE_URL=$env:VITE_SUPABASE_URL --build-arg VITE_SUPABASE_PUBLISHABLE_KEY=$env:VITE_SUPABASE_PUBLISHABLE_KEY
+docker compose up
+```
+
+A plain `docker compose up --build` builds the frontend without them and shows a blank page.
 
 **Data:** the local `.env` points at a hosted Supabase Postgres. If that is the same database production uses,
 test analyses get saved into real history. Analyses and history are stored per user, so sign in with a
