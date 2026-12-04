@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { logger } from '../src/lib/logger.js';
 import { tool, jsonSchema, APICallError } from 'ai';
-import { MockLanguageModelV4 } from 'ai/test';
-import { runAgent, type RunAgentOptions } from '../src/llm/engine.js';
+import { MockLanguageModelV4, convertArrayToReadableStream } from 'ai/test';
+import { runAgent, streamAgent, type RunAgentOptions, type StreamAgentOptions } from '../src/llm/engine.js';
 import { ToolLoopError, AnalysisTimeoutError, LLMProviderError } from '../src/lib/errors.js';
 
 const usage = {
@@ -164,5 +164,125 @@ describe('runAgent', () => {
     const model = new MockLanguageModelV4({ doGenerate: [toolStep(toolCall('c1', 't', {})), textStep('done')] });
     await runAgent(options(model, { onStep: (n) => steps.push(n) }));
     expect(steps).toEqual([1, 2]);
+  });
+});
+
+describe('streamAgent', () => {
+  type Part = Record<string, unknown>;
+  const streamOf = (...parts: Part[]) => ({
+    stream: convertArrayToReadableStream([{ type: 'stream-start', warnings: [] }, ...parts] as never[]),
+  });
+  const textParts = (...deltas: string[]): Part[] => [
+    { type: 'text-start', id: '1' },
+    ...deltas.map((delta) => ({ type: 'text-delta', id: '1', delta })),
+    { type: 'text-end', id: '1' },
+  ];
+  const finish = (unified: 'stop' | 'tool-calls'): Part => ({ type: 'finish', finishReason: { unified, raw: unified }, usage });
+
+  function streamOptions(model: MockLanguageModelV4, overrides: Partial<StreamAgentOptions> = {}) {
+    const events: string[] = [];
+    const opts: StreamAgentOptions = {
+      model,
+      modelName: 'mock-model',
+      system: 'SYS',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: { t: echoTool },
+      maxSteps: 30,
+      timeoutMs: 60_000,
+      onToken: (text) => events.push(`token:${text}`),
+      onToolStart: (name) => events.push(`start:${name}`),
+      onToolDone: (name) => events.push(`done:${name}`),
+      ...overrides,
+    };
+    return { opts, events };
+  }
+
+  it('streams text deltas to onToken in order', async () => {
+    const model = new MockLanguageModelV4({ doStream: [streamOf(...textParts('Hel', 'lo'), finish('stop'))] });
+    const { opts, events } = streamOptions(model);
+    await streamAgent(opts);
+    expect(events).toEqual(['token:Hel', 'token:lo']);
+  });
+
+  it('emits tool start/done around each tool execution, one at a time', async () => {
+    const log: string[] = [];
+    const logging = (name: string) =>
+      tool({
+        inputSchema: jsonSchema<Record<string, unknown>>({ type: 'object' }),
+        execute: async () => {
+          log.push(`exec:${name}`);
+          await new Promise((r) => setTimeout(r, 10));
+          return name;
+        },
+      });
+    const model = new MockLanguageModelV4({
+      doStream: [streamOf(toolCall('c1', 'a', {}), toolCall('c2', 'b', {}), finish('tool-calls')), streamOf(...textParts('ok'), finish('stop'))],
+    });
+    const { opts } = streamOptions(model, {
+      tools: { a: logging('a'), b: logging('b') },
+      onToolStart: (n) => log.push(`start:${n}`),
+      onToolDone: (n) => log.push(`done:${n}`),
+    });
+    await streamAgent(opts);
+    expect(log).toEqual(['start:a', 'exec:a', 'done:a', 'start:b', 'exec:b', 'done:b']);
+  });
+
+  it('sends tool results back to the model', async () => {
+    const model = new MockLanguageModelV4({
+      doStream: [streamOf(toolCall('c1', 't', { q: 1 }), finish('tool-calls')), streamOf(...textParts('ok'), finish('stop'))],
+    });
+    await streamAgent(streamOptions(model).opts);
+    expect(JSON.stringify(model.doStreamCalls[1].prompt)).toContain('echo:{\\"q\\":1}');
+  });
+
+  it('maps a provider error into LLMProviderError', async () => {
+    let n = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        if (n++ === 0) return streamOf(toolCall('c1', 't', {}), finish('tool-calls'));
+        throw providerError(402);
+      },
+    });
+    const run = streamAgent(streamOptions(model).opts);
+    await expect(run).rejects.toBeInstanceOf(LLMProviderError);
+    await expect(run).rejects.toMatchObject({ code: 'LLM_QUOTA_EXCEEDED' });
+  });
+
+  it('throws ToolLoopError at the step limit', async () => {
+    let n = 0;
+    const model = new MockLanguageModelV4({ doStream: async () => streamOf(toolCall(`c${n++}`, 't', {}), finish('tool-calls')) });
+    const run = streamAgent(streamOptions(model, { maxSteps: 2 }).opts);
+    await expect(run).rejects.toBeInstanceOf(ToolLoopError);
+    await expect(run).rejects.toThrow('Exceeded maximum tool iterations (2)');
+  });
+
+  it('throws AnalysisTimeoutError on timeout', async () => {
+    const model = new MockLanguageModelV4({
+      doStream: ({ abortSignal }) =>
+        new Promise((_, reject) => abortSignal?.addEventListener('abort', () => reject(abortSignal.reason))),
+    });
+    const run = streamAgent(streamOptions(model, { timeoutMs: 50 }).opts);
+    await expect(run).rejects.toBeInstanceOf(AnalysisTimeoutError);
+    await expect(run).rejects.toThrow('Chat timed out after 50ms');
+  });
+
+  it("stops when the caller's abortSignal fires", async () => {
+    const controller = new AbortController();
+    const model = new MockLanguageModelV4({
+      doStream: ({ abortSignal }) =>
+        new Promise((_, reject) => abortSignal?.addEventListener('abort', () => reject(abortSignal.reason))),
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(streamAgent(streamOptions(model, { abortSignal: controller.signal }).opts)).rejects.toBeDefined();
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+
+  it('logs llm_run_start and llm_run_done with engine ai-sdk', async () => {
+    const info = vi.spyOn(logger, 'info');
+    const model = new MockLanguageModelV4({ doStream: [streamOf(...textParts('x'), finish('stop'))] });
+    await streamAgent(streamOptions(model).opts);
+    expect(info).toHaveBeenCalledWith('llm_run_start', expect.objectContaining({ engine: 'ai-sdk', model: 'mock-model' }));
+    expect(info).toHaveBeenCalledWith('llm_run_done', expect.objectContaining({ engine: 'ai-sdk', steps: 1 }));
+    info.mockRestore();
   });
 });
