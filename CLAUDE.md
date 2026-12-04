@@ -55,15 +55,27 @@ CLI (cli/) or Web API (web/) → AnalysisService (services/) → StockAnalysisOr
         1. news-server.ts (Finnhub REST API) — company/market news
         2. fundamentals-server.ts (yahoo-finance2) — price, fundamentals, analyst recs
         3. history-server.ts (Pinecone) — RAG over past analyses
-    → LLM agentic loop (Anthropic or OpenAI) calls tools iteratively until done
+    → shared LLM engine (llm/, Vercel AI SDK) runs the tool loop until done
     → Final report returned as markdown string
 ```
 
 **Important**: MCP servers are launched as compiled JS child processes (`dist/servers/*.js`). You must run `npm run build` before `npm run dev` or `npm run cli`. The build script also runs `prisma generate` to update the Prisma client.
 
-### Dual-provider LLM support
+### Shared LLM engine (`packages/server/src/llm/`)
 
-The orchestrator (`packages/server/src/agent/orchestrator.ts`) supports both Anthropic and OpenAI-compatible APIs. Model name determines the provider: `claude-*` uses Anthropic SDK, `gemini-*` auto-configures to Google's OpenAI-compatible endpoint, everything else uses OpenAI SDK (works with Groq, etc. via `OPENAI_BASE_URL`). When `GCP_PROJECT` env var is set, Anthropic calls go through Vertex AI (via `@anthropic-ai/vertex-sdk`). Default model is `gemini-2.5-flash`, configurable via `MODEL` env var.
+Both agents (the analysis orchestrator and the chat route) run on one engine built on the Vercel AI SDK (`ai` package). Design and migration plan: `docs/llm-engine-migration/README.md`.
+
+- `provider.ts`: `getLanguageModel(MODEL)` picks the provider from the model name.
+  - `claude-*` uses `@ai-sdk/anthropic`, or Claude on Vertex AI (`@ai-sdk/google-vertex`) when `GCP_PROJECT` is set.
+  - `gemini-*` uses Google's OpenAI-compatible endpoint (`@ai-sdk/openai-compatible`).
+  - Anything else uses `@ai-sdk/openai` Chat Completions (Groq etc. via `OPENAI_BASE_URL`).
+  - The default model is `gemini-2.5-flash`.
+- `engine.ts`: `runAgent` (analysis, `generateText`) and `streamAgent` (chat, `streamText`).
+  - Both run with no automatic retries, one tool at a time, a step limit and an overall timeout.
+  - Both map provider failures to `LLMProviderError` and log `llm_run_start` / `llm_run_done` with `engine: ai-sdk`.
+- `tools.ts`: `mcpToolsToAiSdk` wraps the MCP servers' tools as AI SDK tools. Each call has a 30s timeout, and a failing tool returns `Error: ...` to the model.
+- The analysis agent adds `submit_stock_analysis` (`agent/tool-schemas.ts`) to capture structured data per stock.
+- Tests use `MockLanguageModelV4` from `ai/test`. AI SDK package versions are pinned exactly.
 
 ### MCP servers
 
@@ -103,13 +115,14 @@ Uses Vitest. Run with `npm test` from root or `npx vitest run` from `packages/se
 - `watchlist.json` — default stock watchlist (array of `{"symbol": "..."}` objects)
 - `packages/shared/src/schemas.ts` — Zod schemas: `NewsArticle`, `StockFundamentals`, `StockAnalysis`, `AnalysisResult`, `Sentiment`, etc.
 - `packages/server/src/agent/prompts.ts` — system prompt defining the LLM's analysis workflow and report format
-- `packages/server/src/agent/orchestrator.ts` — dual-provider agentic loop
+- `packages/server/src/agent/orchestrator.ts` — analysis agent (builds the tools and prompt, calls `runAgent`)
+- `packages/server/src/llm/` — shared LLM engine (provider selection, tool loop, MCP tool adapter)
 - `packages/server/src/lib/pinecone.ts` — shared Pinecone helpers (used by MCP history server and Express routes)
 - `.env` — API keys and config:
   - `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `FINNHUB_API_KEY`, `PINECONE_API_KEY`
   - `DATABASE_URL` — PostgreSQL connection string (requires `pgvector` extension enabled)
   - `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` — used by auth middleware to validate JWT tokens
-  - `MODEL` — LLM model name (default: `gemini-2.5-flash`); determines provider (see orchestrator)
+  - `MODEL` — LLM model name (default: `gemini-2.5-flash`); determines provider (see `llm/provider.ts`)
   - `PORT` — optional, default 8001
-  - `GCP_PROJECT` — optional; if set, Anthropic calls route through Vertex AI
+  - `GCP_PROJECT` — optional; if set, Claude models run on Vertex AI (optional `GCP_REGION`, default `us-central1`)
   - `OPENAI_BASE_URL` — optional; override for OpenAI-compatible endpoints (Groq, etc.)
