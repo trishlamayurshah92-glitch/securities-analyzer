@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { logger } from '../src/lib/logger.js';
 import { tool, jsonSchema, APICallError } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { runAgent, type RunAgentOptions } from '../src/llm/engine.js';
@@ -144,6 +145,18 @@ describe('runAgent', () => {
       .flatMap((m) => m.content as Array<{ output: { type: string } }>);
     expect(results).toHaveLength(2);
     expect(results.map((r) => r.output.type)).toEqual(['error-text', 'error-text']);
+  });
+
+  it('logs llm_run_start and llm_run_done with engine ai-sdk', async () => {
+    const info = vi.spyOn(logger, 'info');
+    const model = new MockLanguageModelV4({ doGenerate: [toolStep(toolCall('c1', 't', {})), textStep('done')] });
+    await runAgent(options(model));
+    expect(info).toHaveBeenCalledWith('llm_run_start', expect.objectContaining({ engine: 'ai-sdk', model: 'mock-model' }));
+    expect(info).toHaveBeenCalledWith(
+      'llm_run_done',
+      expect.objectContaining({ engine: 'ai-sdk', model: 'mock-model', steps: 2, duration_ms: expect.any(Number) }),
+    );
+    info.mockRestore();
   });
 
   it('calls onStep with 1-based step numbers', async () => {

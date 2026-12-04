@@ -24,6 +24,8 @@ export interface RunAgentOptions {
  * tools run one at a time, a hard step limit and an overall timeout.
  */
 export async function runAgent(opts: RunAgentOptions): Promise<{ text: string; steps: number }> {
+  const t0 = Date.now();
+  logger.info('llm_run_start', { engine: 'ai-sdk', model: opts.modelName, max_steps: opts.maxSteps });
   try {
     const result = await generateText({
       model: opts.model,
@@ -44,6 +46,12 @@ export async function runAgent(opts: RunAgentOptions): Promise<{ text: string; s
     if (result.finishReason === 'tool-calls' && result.steps.length >= opts.maxSteps) {
       throw new ToolLoopError(`Exceeded maximum tool iterations (${opts.maxSteps})`);
     }
+    logger.info('llm_run_done', {
+      engine: 'ai-sdk',
+      model: opts.modelName,
+      steps: result.steps.length,
+      duration_ms: Date.now() - t0,
+    });
     return { text: result.text, steps: result.steps.length };
   } catch (e) {
     if (e instanceof DOMException && e.name === 'TimeoutError') {
