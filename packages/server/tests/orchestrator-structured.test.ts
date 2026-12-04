@@ -1,6 +1,4 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type Anthropic from '@anthropic-ai/sdk';
-import type OpenAI from 'openai';
 
 // Mock the MCP client manager
 const mockGetAllTools = vi.fn();
@@ -18,6 +16,8 @@ vi.mock('../src/agent/mcp-client.js', () => ({
     isConnected: () => true,
   })),
 }));
+
+import { MockLanguageModelV4 } from 'ai/test';
 
 const { StockAnalysisOrchestrator } = await import('../src/agent/orchestrator.js');
 
@@ -58,31 +58,29 @@ beforeEach(() => {
   ]);
 });
 
-describe('Orchestrator structured analysis — Anthropic loop', () => {
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+const submitStep = (id: string, payload: unknown) => ({
+  content: [{ type: 'tool-call' as const, toolCallId: id, toolName: 'submit_stock_analysis', input: JSON.stringify(payload) }],
+  finishReason: { unified: 'tool-calls' as const, raw: 'tool_calls' },
+  usage,
+  warnings: [],
+});
+const textStep = (text: string) => ({
+  content: [{ type: 'text' as const, text }],
+  finishReason: { unified: 'stop' as const, raw: 'stop' },
+  usage,
+  warnings: [],
+});
+
+describe('Orchestrator structured analysis', () => {
   it('captures valid submit_stock_analysis in structuredPayloads', async () => {
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        stop_reason: 'tool_use',
-        content: [
-          {
-            type: 'tool_use',
-            id: 'tool_struct_1',
-            name: 'submit_stock_analysis',
-            input: validPayload,
-          },
-        ],
-      } as unknown as Anthropic.Message)
-      .mockResolvedValueOnce({
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: '### AAPL - Apple Inc.\n\n**Sentiment:** Bullish' }],
-      } as unknown as Anthropic.Message);
-
-    const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'claude-sonnet-4-20250514',
+    const languageModel = new MockLanguageModelV4({
+      doGenerate: [submitStep('tool_struct_1', validPayload), textStep('### AAPL - Apple Inc.\n\n**Sentiment:** Bullish')],
     });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
 
     const { report, structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
@@ -93,200 +91,46 @@ describe('Orchestrator structured analysis — Anthropic loop', () => {
     expect(data.beta).toBe(1.29);
   });
 
-  it('returns {"status":"ok"} to LLM for submit_stock_analysis (not MCP called)', async () => {
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        stop_reason: 'tool_use',
-        content: [
-          {
-            type: 'tool_use',
-            id: 'tool_struct_2',
-            name: 'submit_stock_analysis',
-            input: validPayload,
-          },
-        ],
-      } as unknown as Anthropic.Message)
-      .mockResolvedValueOnce({
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'Done.' }],
-      } as unknown as Anthropic.Message);
-
-    const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'claude-sonnet-4-20250514',
+  it('returns {"status":"ok"} to the model and does not call MCP for submit_stock_analysis', async () => {
+    const languageModel = new MockLanguageModelV4({
+      doGenerate: [submitStep('tool_struct_2', validPayload), textStep('Done.')],
     });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
 
     await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
-    // MCP callTool should NOT have been called for submit_stock_analysis
     expect(mockCallTool).not.toHaveBeenCalledWith('submit_stock_analysis', expect.anything());
-
-    // Second call to create should include tool_result with status ok
-    const secondCall = mockCreate.mock.calls[1][0];
-    const toolResults = secondCall.messages[secondCall.messages.length - 1].content;
-    expect(toolResults[0].content).toBe('{"status":"ok"}');
-    expect(toolResults[0].tool_use_id).toBe('tool_struct_2');
+    const toolMessages = languageModel.doGenerateCalls[1].prompt.filter((m) => m.role === 'tool');
+    const results = toolMessages.flatMap((m) => m.content as Array<{ toolCallId: string; output: { value: unknown } }>);
+    expect(results[0].toolCallId).toBe('tool_struct_2');
+    expect(results[0].output.value).toBe('{"status":"ok"}');
   });
 
   it('sets null entry for invalid submit_stock_analysis payload', async () => {
     const invalidPayload = { schemaVersion: 1, symbol: 'AAPL' }; // missing many required fields
-
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        stop_reason: 'tool_use',
-        content: [
-          {
-            type: 'tool_use',
-            id: 'tool_struct_3',
-            name: 'submit_stock_analysis',
-            input: invalidPayload,
-          },
-        ],
-      } as unknown as Anthropic.Message)
-      .mockResolvedValueOnce({
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'Done.' }],
-      } as unknown as Anthropic.Message);
-
-    const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'claude-sonnet-4-20250514',
+    const languageModel = new MockLanguageModelV4({
+      doGenerate: [submitStep('tool_struct_3', invalidPayload), textStep('Done.')],
     });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
 
     const { structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
     expect(structuredPayloads.has('AAPL')).toBe(true);
     expect(structuredPayloads.get('AAPL')).toBeNull();
   });
-});
 
-describe('Orchestrator structured analysis — OpenAI loop', () => {
-  it('captures valid submit_stock_analysis in structuredPayloads', async () => {
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant',
-            content: null,
-            tool_calls: [{
-              id: 'call_struct_1',
-              type: 'function',
-              function: { name: 'submit_stock_analysis', arguments: JSON.stringify(validPayload) },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant',
-            content: '### AAPL - Apple Inc.\n\n**Sentiment:** Bullish',
-            tool_calls: null,
-          },
-        }],
-      });
-
-    const mockClient = {
-      chat: { completions: { create: mockCreate } },
-    } as unknown as OpenAI;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'gpt-4o-mini',
+  it('last submission for the same symbol wins', async () => {
+    const languageModel = new MockLanguageModelV4({
+      doGenerate: [
+        submitStep('s1', { ...validPayload, sentiment: 'Bearish' }),
+        submitStep('s2', validPayload),
+        textStep('Done.'),
+      ],
     });
-
-    const { report, structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
-
-    expect(report).toContain('AAPL');
-    expect(structuredPayloads.has('AAPL')).toBe(true);
-    const data = structuredPayloads.get('AAPL') as typeof validPayload;
-    expect(data.sentiment).toBe('Bullish');
-    expect(data.beta).toBe(1.29);
-  });
-
-  it('returns {"status":"ok"} to LLM and does not call MCP for submit_stock_analysis', async () => {
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant',
-            content: null,
-            tool_calls: [{
-              id: 'call_struct_2',
-              type: 'function',
-              function: { name: 'submit_stock_analysis', arguments: JSON.stringify(validPayload) },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{
-          message: { role: 'assistant', content: 'Done.', tool_calls: null },
-        }],
-      });
-
-    const mockClient = {
-      chat: { completions: { create: mockCreate } },
-    } as unknown as OpenAI;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'gpt-4o-mini',
-    });
-
-    await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
-
-    // MCP callTool should NOT have been called for submit_stock_analysis
-    expect(mockCallTool).not.toHaveBeenCalledWith('submit_stock_analysis', expect.anything());
-
-    // Second call should have a tool message with status ok
-    const secondCallMessages = mockCreate.mock.calls[1][0].messages;
-    const toolMsg = secondCallMessages.find(
-      (m: any) => m.role === 'tool' && m.tool_call_id === 'call_struct_2',
-    );
-    expect(toolMsg).toBeDefined();
-    expect(toolMsg.content).toBe('{"status":"ok"}');
-  });
-
-  it('sets null entry for invalid payload', async () => {
-    const invalidPayload = { schemaVersion: 1, symbol: 'AAPL' };
-
-    const mockCreate = vi.fn()
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant',
-            content: null,
-            tool_calls: [{
-              id: 'call_struct_3',
-              type: 'function',
-              function: { name: 'submit_stock_analysis', arguments: JSON.stringify(invalidPayload) },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{
-          message: { role: 'assistant', content: 'Done.', tool_calls: null },
-        }],
-      });
-
-    const mockClient = {
-      chat: { completions: { create: mockCreate } },
-    } as unknown as OpenAI;
-
-    const orchestrator = new StockAnalysisOrchestrator({
-      client: mockClient,
-      model: 'gpt-4o-mini',
-    });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
 
     const { structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
-    expect(structuredPayloads.has('AAPL')).toBe(true);
-    expect(structuredPayloads.get('AAPL')).toBeNull();
+    expect((structuredPayloads.get('AAPL') as typeof validPayload).sentiment).toBe('Bullish');
   });
 });
