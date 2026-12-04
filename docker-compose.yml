@@ -1,6 +1,12 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      # The frontend's Supabase settings are baked into the bundle at build time.
+      # Run with `docker compose --env-file frontend/.env up --build` so these resolve.
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?run with --env-file frontend/.env}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:?run with --env-file frontend/.env}
     ports:
       - "8001:8001"
     env_file:
