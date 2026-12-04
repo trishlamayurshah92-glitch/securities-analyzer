@@ -201,7 +201,7 @@ Cloud Run on every push to `main`. Production only changes when a phase is merge
 | Dev | `npm run build && npm run dev` (backend on :8001), then `cd frontend && npm run dev`, then open http://localhost:5173 | B, C, E, F, H |
 | Docker | see "Running Docker locally" below, then open http://localhost:8001 (uses `.env`) | A, D, G: the same image Cloud Run runs |
 | CI | the `docker-smoke` check on every PR builds the image and boots it (`/health`, Node v22) | every PR, and a backstop for A, D, G |
-| CLI | `npm run cli -- --symbols AAPL NVDA --format markdown` | B, E, H, and the step 11 comparison |
+| CLI | `cd packages/server; npm run cli -- --symbols AAPL NVDA --format markdown` | B, E, H, and the step 11 comparison |
 
 **Running Docker locally.** The frontend's Supabase settings are baked in at build time and must be passed as build args, as `deploy.yml` does. In PowerShell, from the repo root:
 
@@ -221,7 +221,7 @@ test analyses get saved into real history. Analyses and history are stored per u
 
 - **A: Node 22.** Build and run the Docker image locally. Sign in, open the watchlist, news, history and chat pages, and run one analysis. Everything behaves as before. `docker compose exec app node -v` prints `v22.x`, and the `docker-smoke` check is green on the PR.
 - **B: Analysis on the engine.**
-  - Run one analysis from the web app and one from the CLI (`npm run cli -- --symbols AAPL NVDA --format markdown`).
+  - Run one analysis from the web app and one from the CLI (`cd packages/server; npm run cli -- --symbols AAPL NVDA --format markdown`).
   - Check the report looks the same as before.
   - Check that History shows the new snapshot with price, P/E, market cap, etc. filled in.
   - Temporarily set an invalid `GEMINI_API_KEY` and confirm you get the friendly "rejected the API key" message.
@@ -273,7 +273,7 @@ test analyses get saved into real history. Analyses and history are stored per u
 - Remove `runAnthropicLoop` and `runOpenAILoop`, and `createClient`.
 - `tool-schemas.ts` builds `submit_stock_analysis` as an AI SDK tool, as described above.
 - Rewrite `orchestrator.test.ts` and `orchestrator-structured.test.ts` against `MockLanguageModelV4`. Keep every existing test case's intent.
-- Verify by hand: `npm run cli -- --symbols AAPL NVDA --format markdown` on `gemini-2.5-flash`, then compare the report shape and stored snapshot fields with a run from `main`.
+- Verify by hand: `cd packages/server; npm run cli -- --symbols AAPL NVDA --format markdown` on `gemini-2.5-flash`, then compare the report shape and stored snapshot fields with a run from `main`.
 
 ### Step 4: Move the chat agent onto the engine
 - `routes/chat.ts` uses `engine.stream()`. Remove `runAnthropicStreamingLoop`, `runOpenAIStreamingLoop` and the local client factories.

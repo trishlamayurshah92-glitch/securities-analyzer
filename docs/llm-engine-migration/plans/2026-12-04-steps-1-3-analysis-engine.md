@@ -350,7 +350,7 @@ Expected: all pass, the build succeeds, and `analysis-service.test.ts` and `cli.
 
 Report what changed, then give the user these steps (from the README):
 1. **Dev mode:** `npm run build && npm run dev`, then `cd frontend && npm run dev`, then http://localhost:5173. Sign in with the test account and run an analysis on 1–2 symbols. The report looks like before. History shows the snapshot with price, P/E, market cap, etc.
-2. **CLI:** `npm run cli -- --symbols AAPL NVDA --format markdown`. The report renders.
+2. **CLI:** `cd packages/server; npm run cli -- --symbols AAPL NVDA --format markdown`. The report renders.
 3. **Error handling:** set `GEMINI_API_KEY=bad` in `.env` temporarily, restart the backend and run an analysis. The error shown matches what `main` shows for the same bad key. (Google may answer a bad key with HTTP 400 rather than 401. In that case both versions show the generic message, and that's still parity.) Then restore the key.
 4. **Chat:** it's unchanged in this step, but quickly confirm it still answers.
 
