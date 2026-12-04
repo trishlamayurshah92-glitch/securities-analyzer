@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
+import { APICallError } from 'ai';
+import { MockLanguageModelV4, convertArrayToReadableStream } from 'ai/test';
 
 // ---------------------------------------------------------------------------
 // Module mocks — must be declared before the dynamic import of the route
@@ -16,7 +18,6 @@ vi.mock('../src/agent/chat-prompts.js', () => ({
 }));
 
 const mockCallTool = vi.fn();
-const mockGetAllTools = vi.fn().mockReturnValue([]);
 const mockGetMCPManager = vi.fn();
 
 vi.mock('../src/agent/mcp-singleton.js', () => ({
@@ -32,22 +33,17 @@ vi.mock('../src/lib/db.js', () => ({
   },
 }));
 
-// Anthropic SDK: expose the stream function so tests can control it per-call
-const mockAnthropicStream = vi.fn();
-
-vi.mock('@anthropic-ai/sdk', () => ({
-  default: vi.fn().mockImplementation(() => ({
-    messages: { stream: mockAnthropicStream },
-  })),
+const mockSearchHistory = vi.fn();
+vi.mock('../src/lib/vector-store.js', () => ({
+  searchHistoryBroadQuery: (...args: unknown[]) => mockSearchHistory(...args),
 }));
 
-// OpenAI SDK: expose the create function so tests can control it per-call
-const mockOpenAICreate = vi.fn();
-
-vi.mock('openai', () => ({
-  default: vi.fn().mockImplementation(() => ({
-    chat: { completions: { create: mockOpenAICreate } },
-  })),
+// The language model is a per-test MockLanguageModelV4; isAnthropicModel stays real.
+let currentModel: MockLanguageModelV4;
+const mockGetLanguageModel = vi.fn((_name: string) => currentModel);
+vi.mock('../src/llm/provider.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/llm/provider.js')>()),
+  getLanguageModel: (name: string) => mockGetLanguageModel(name),
 }));
 
 // ---------------------------------------------------------------------------
@@ -76,24 +72,37 @@ function parseSSE(body: string): Array<Record<string, unknown>> {
     .filter(Boolean) as Array<Record<string, unknown>>;
 }
 
-/**
- * Build a fake Anthropic streaming object.
- * `textChunks` are fired synchronously when `on('text', handler)` is called,
- * matching real behaviour where text events emit before finalMessage resolves.
- */
-function makeAnthropicStream(textChunks: string[], finalMsg: object) {
-  return {
-    on: vi.fn((event: string, handler: (t: string) => void) => {
-      if (event === 'text') textChunks.forEach((t) => handler(t));
-    }),
-    finalMessage: vi.fn().mockResolvedValue(finalMsg),
-  };
-}
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 1, text: 1, reasoning: undefined },
+};
+type Part = Record<string, unknown>;
+const finish = (unified: 'stop' | 'tool-calls'): Part => ({ type: 'finish', finishReason: { unified, raw: unified }, usage });
+const streamOf = (...parts: Part[]) => ({
+  stream: convertArrayToReadableStream([{ type: 'stream-start', warnings: [] }, ...parts] as never[]),
+});
+/** A model step that streams the given text deltas and stops. */
+const textStep = (...deltas: string[]) =>
+  streamOf(
+    ...(deltas.length
+      ? [{ type: 'text-start', id: '1' }, ...deltas.map((delta) => ({ type: 'text-delta', id: '1', delta })), { type: 'text-end', id: '1' }]
+      : []),
+    finish('stop'),
+  );
+/** A model step that calls one tool. */
+const toolStep = (toolName: string, input: object) =>
+  streamOf({ type: 'tool-call', toolCallId: 'call-1', toolName, input: JSON.stringify(input) }, finish('tool-calls'));
 
 /** Default MCP manager stub used by most tests. */
 function defaultMCPManager(tools: object[] = []) {
-  return { getAllToolsForClaude: () => tools, callTool: mockCallTool, cleanup: vi.fn().mockResolvedValue(undefined) };
+  return {
+    getAllToolsForClaude: () => tools,
+    callToolWithTimeout: (name: string, args: unknown, timeoutMs: number) => mockCallTool(name, args, timeoutMs),
+    cleanup: vi.fn().mockResolvedValue(undefined),
+  };
 }
+
+const post = (body: object) => request(createApp()).post('/api/chat').send(body);
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
@@ -102,9 +111,8 @@ function defaultMCPManager(tools: object[] = []) {
 beforeEach(() => {
   vi.clearAllMocks();
   delete process.env.MODEL;
-  delete process.env.GEMINI_API_KEY;
-
-  // Default: MCP manager resolves immediately with no tools
+  currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
+  mockSearchHistory.mockResolvedValue([]);
   mockGetMCPManager.mockResolvedValue(defaultMCPManager());
 });
 
@@ -114,121 +122,114 @@ beforeEach(() => {
 
 describe('POST /api/chat — input validation', () => {
   it('returns 400 when message field is absent', async () => {
-    const res = await request(createApp()).post('/api/chat').send({});
+    const res = await post({});
     expect(res.status).toBe(400);
     expect(res.body.detail).toBeTruthy();
   });
 
   it('returns 400 when message is not a string', async () => {
-    const res = await request(createApp()).post('/api/chat').send({ message: 123 });
+    const res = await post({ message: 123 });
     expect(res.status).toBe(400);
   });
 
   it('returns 400 when message is an empty string', async () => {
-    const res = await request(createApp()).post('/api/chat').send({ message: '' });
+    const res = await post({ message: '' });
     expect(res.status).toBe(400);
   });
 });
 
 describe('POST /api/chat — SSE setup', () => {
   it('sets Content-Type: text/event-stream', async () => {
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'Hi', tool_calls: null } }],
-    });
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'hi' });
-
+    const res = await post({ message: 'hi' });
     expect(res.headers['content-type']).toContain('text/event-stream');
   });
 
   it('sets Cache-Control: no-cache', async () => {
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'Hi', tool_calls: null } }],
-    });
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'hi' });
-
-    expect(res.headers['cache-control']).toContain('no-cache');
+    const res = await post({ message: 'hi' });
+    expect(res.headers['cache-control']).toBe('no-cache');
   });
 });
 
-describe('POST /api/chat — OpenAI path (no tool calls)', () => {
-  beforeEach(() => {
-    process.env.MODEL = 'gpt-4o';
-  });
-
+describe('POST /api/chat — streaming', () => {
   it('streams token events then sends done', async () => {
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'Hello world', tool_calls: null } }],
-    });
+    currentModel = new MockLanguageModelV4({ doStream: [textStep('Hello', ' world')] });
+    const events = parseSSE((await post({ message: 'hi' })).text);
 
-    const res = await request(createApp()).post('/api/chat').send({ message: 'hi' });
-    const events = parseSSE(res.text);
-
-    const allText = events.filter((e) => e.type === 'token').map((e) => e.content).join('');
-    expect(allText).toBe('Hello world');
+    expect(events.filter((e) => e.type === 'token').map((e) => e.content)).toEqual(['Hello', ' world']);
     expect(events.at(-1)).toMatchObject({ type: 'done' });
   });
 
   it('done is always the very last SSE event', async () => {
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'Response text', tool_calls: null } }],
-    });
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
+    const events = parseSSE((await post({ message: 'test' })).text);
     expect(events.at(-1)?.type).toBe('done');
   });
 
-  it('handles null content without stalling', async () => {
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: null, tool_calls: null } }],
-    });
+  it('sends done when the model returns no text', async () => {
+    currentModel = new MockLanguageModelV4({ doStream: [textStep()] });
+    const events = parseSSE((await post({ message: 'test' })).text);
 
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
+    expect(events.some((e) => e.type === 'token')).toBe(false);
     expect(events.at(-1)).toMatchObject({ type: 'done' });
   });
 
   it('includes system prompt and user message in the LLM call', async () => {
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'ok', tool_calls: null } }],
-    });
+    await post({ message: 'What is AAPL?' });
 
-    await request(createApp()).post('/api/chat').send({ message: 'What is AAPL?' });
-
-    const msgs: any[] = mockOpenAICreate.mock.calls[0][0].messages;
-    expect(msgs[0].role).toBe('system');
-    expect(msgs.at(-1)).toMatchObject({ role: 'user', content: 'What is AAPL?' });
+    const prompt = currentModel.doStreamCalls[0].prompt;
+    expect(prompt[0]).toEqual({ role: 'system', content: 'You are a stock assistant.' });
+    expect(prompt.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'What is AAPL?' }] });
   });
 
   it('prepends conversation history to the message list', async () => {
-    mockOpenAICreate.mockResolvedValue({
-      choices: [{ message: { content: 'ok', tool_calls: null } }],
+    await post({
+      message: 'Follow-up',
+      history: [
+        { role: 'user', content: 'First question' },
+        { role: 'assistant', content: 'First answer' },
+      ],
     });
 
-    await request(createApp())
-      .post('/api/chat')
-      .send({
-        message: 'Follow-up',
-        history: [
-          { role: 'user', content: 'First question' },
-          { role: 'assistant', content: 'First answer' },
-        ],
-      });
+    const prompt = currentModel.doStreamCalls[0].prompt;
+    expect(prompt.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+    expect(JSON.stringify(prompt)).toContain('First answer');
+  });
 
-    const msgs: any[] = mockOpenAICreate.mock.calls[0][0].messages;
-    const roles = msgs.map((m: any) => m.role);
-    // system + user(history) + assistant(history) + user(current)
-    expect(roles).toEqual(['system', 'user', 'assistant', 'user']);
+  it('sends context_retrieved before tokens', async () => {
+    mockSearchHistory.mockResolvedValue([
+      { symbol: 'AAPL', section: null, date: '2026-01-01', sentiment: 'Bullish', price: 1, text: 'a' },
+      { symbol: 'NVDA', section: null, date: '2026-01-02', sentiment: 'Bearish', price: 2, text: 'b' },
+    ]);
+    const events = parseSSE((await post({ message: 'hi' })).text);
+
+    const ctx = events.findIndex((e) => e.type === 'context_retrieved');
+    expect(events[ctx]).toEqual({ type: 'context_retrieved', count: 2 });
+    expect(ctx).toBeLessThan(events.findIndex((e) => e.type === 'token'));
   });
 });
 
-describe('POST /api/chat — OpenAI path (tool calls)', () => {
+describe('POST /api/chat — model selection', () => {
+  it('uses MODEL to pick the model, defaulting to gemini-2.5-flash', async () => {
+    await post({ message: 'hi' });
+    expect(mockGetLanguageModel).toHaveBeenCalledWith('gemini-2.5-flash');
+
+    process.env.MODEL = 'claude-x';
+    currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
+    await post({ message: 'hi' });
+    expect(mockGetLanguageModel).toHaveBeenLastCalledWith('claude-x');
+  });
+
+  it('sends maxOutputTokens 4096 only for claude models', async () => {
+    await post({ message: 'hi' });
+    expect(currentModel.doStreamCalls[0].maxOutputTokens).toBeUndefined();
+
+    process.env.MODEL = 'claude-x';
+    currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
+    await post({ message: 'hi' });
+    expect(currentModel.doStreamCalls[0].maxOutputTokens).toBe(4096);
+  });
+});
+
+describe('POST /api/chat — tool calls', () => {
   const TOOL = {
     name: 'get_stock_fundamentals',
     description: 'Get fundamentals',
@@ -236,279 +237,92 @@ describe('POST /api/chat — OpenAI path (tool calls)', () => {
   };
 
   beforeEach(() => {
-    process.env.MODEL = 'gpt-4o';
     mockGetMCPManager.mockResolvedValue(defaultMCPManager([TOOL]));
+    currentModel = new MockLanguageModelV4({
+      doStream: [toolStep('get_stock_fundamentals', { symbol: 'AAPL' }), textStep('AAPL looks fine')],
+    });
   });
 
-  it('emits tool_start and tool_done, calls callTool, ends with done', async () => {
-    mockCallTool.mockResolvedValue('{"price":150}');
-    mockOpenAICreate
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant', content: null,
-            tool_calls: [{
-              id: 'call_1', type: 'function',
-              function: { name: 'get_stock_fundamentals', arguments: '{"symbol":"AAPL"}' },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{ message: { content: 'AAPL is $150.', tool_calls: null } }],
-      });
+  it('emits tool_start and tool_done, calls the tool, ends with done', async () => {
+    mockCallTool.mockResolvedValue('{"price":200}');
+    const events = parseSSE((await post({ message: 'How is AAPL?' })).text);
 
-    const res = await request(createApp())
-      .post('/api/chat')
-      .send({ message: 'What is AAPL price?' });
-
-    const events = parseSSE(res.text);
-    const types = events.map((e) => e.type);
-
-    expect(types).toContain('tool_start');
-    expect(types).toContain('tool_done');
-    expect(events.find((e) => e.type === 'tool_start')).toMatchObject({ name: 'get_stock_fundamentals' });
-    expect(mockCallTool).toHaveBeenCalledWith('get_stock_fundamentals', { symbol: 'AAPL' });
-    expect(events.at(-1)).toMatchObject({ type: 'done' });
+    expect(mockCallTool).toHaveBeenCalledWith('get_stock_fundamentals', { symbol: 'AAPL' }, 30_000);
+    expect(events.map((e) => e.type)).toEqual(['context_retrieved', 'tool_start', 'tool_done', 'token', 'done']);
+    expect(events[1]).toEqual({ type: 'tool_start', name: 'get_stock_fundamentals' });
+    expect(events[2]).toEqual({ type: 'tool_done', name: 'get_stock_fundamentals' });
   });
 
   it('passes tool result back to LLM in the second call', async () => {
     mockCallTool.mockResolvedValue('{"price":200}');
-    mockOpenAICreate
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant', content: null,
-            tool_calls: [{
-              id: 'call_1', type: 'function',
-              function: { name: 'get_stock_fundamentals', arguments: '{"symbol":"MSFT"}' },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{ message: { content: 'MSFT is $200.', tool_calls: null } }],
-      });
+    await post({ message: 'How is AAPL?' });
 
-    await request(createApp()).post('/api/chat').send({ message: 'MSFT price?' });
-
-    const secondCallMessages: any[] = mockOpenAICreate.mock.calls[1][0].messages;
-    const toolMsg = secondCallMessages.find((m: any) => m.role === 'tool');
-    expect(toolMsg).toBeDefined();
-    expect(toolMsg.content).toContain('200');
-    expect(toolMsg.tool_call_id).toBe('call_1');
+    expect(currentModel.doStreamCalls).toHaveLength(2);
+    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('{\\"price\\":200}');
   });
 
-  it('stream still terminates when callTool throws (no stall)', async () => {
-    mockCallTool.mockRejectedValue(new Error('MCP server down'));
-    mockOpenAICreate
-      .mockResolvedValueOnce({
-        choices: [{
-          message: {
-            role: 'assistant', content: null,
-            tool_calls: [{
-              id: 'call_1', type: 'function',
-              function: { name: 'get_stock_fundamentals', arguments: '{"symbol":"AAPL"}' },
-            }],
-          },
-        }],
-      })
-      .mockResolvedValueOnce({
-        choices: [{ message: { content: 'Could not fetch data.', tool_calls: null } }],
-      });
+  it('stream still terminates when the tool throws', async () => {
+    mockCallTool.mockRejectedValue(new Error('upstream down'));
+    const events = parseSSE((await post({ message: 'How is AAPL?' })).text);
 
-    const res = await request(createApp()).post('/api/chat').send({ message: 'AAPL?' });
-    const events = parseSSE(res.text);
-    const lastType = events.at(-1)?.type;
-
-    // Stream MUST terminate — frontend only clears streaming=true on done or error
-    expect(['done', 'error']).toContain(lastType);
-  });
-});
-
-describe('POST /api/chat — Anthropic path (no tool calls)', () => {
-  beforeEach(() => {
-    process.env.MODEL = 'claude-sonnet-4-20250514';
-  });
-
-  it('fires token events for each streamed chunk', async () => {
-    mockAnthropicStream.mockReturnValue(
-      makeAnthropicStream(['Hello ', 'world'], {
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'Hello world' }],
-      }),
-    );
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'hi' });
-    const events = parseSSE(res.text);
-
-    const text = events.filter((e) => e.type === 'token').map((e) => e.content).join('');
-    expect(text).toBe('Hello world');
+    expect(events.some((e) => e.type === 'tool_done')).toBe(true);
+    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('Error: Error: upstream down');
     expect(events.at(-1)).toMatchObject({ type: 'done' });
   });
 
-  it('done is always the very last SSE event', async () => {
-    mockAnthropicStream.mockReturnValue(
-      makeAnthropicStream(['Hi'], {
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'Hi' }],
-      }),
-    );
+  it('chat can use store_analysis', async () => {
+    const store = { name: 'store_analysis', description: 'Store', input_schema: { type: 'object' } };
+    mockGetMCPManager.mockResolvedValue(defaultMCPManager([TOOL, store]));
+    currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
+    await post({ message: 'hi' });
 
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
-    expect(events.at(-1)?.type).toBe('done');
-  });
-
-  it('breaks when stop_reason is end_turn with no tool blocks', async () => {
-    const stream = makeAnthropicStream([], {
-      stop_reason: 'end_turn',
-      content: [],
-    });
-    mockAnthropicStream.mockReturnValue(stream);
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'ok' });
-    const events = parseSSE(res.text);
-
-    // Should only call stream once (no retry loop)
-    expect(mockAnthropicStream).toHaveBeenCalledTimes(1);
-    expect(events.at(-1)).toMatchObject({ type: 'done' });
-  });
-});
-
-describe('POST /api/chat — Anthropic path (tool calls)', () => {
-  const TOOL = {
-    name: 'get_company_news',
-    description: 'Get news',
-    input_schema: { type: 'object' },
-  };
-
-  beforeEach(() => {
-    process.env.MODEL = 'claude-sonnet-4-20250514';
-    mockGetMCPManager.mockResolvedValue(defaultMCPManager([TOOL]));
-  });
-
-  it('executes tool, emits tool events, ends with done', async () => {
-    mockCallTool.mockResolvedValue('[{"headline":"Big news"}]');
-
-    mockAnthropicStream
-      .mockReturnValueOnce(
-        makeAnthropicStream([], {
-          stop_reason: 'tool_use',
-          content: [
-            { type: 'tool_use', id: 'tu_1', name: 'get_company_news', input: { symbol: 'TSLA' } },
-          ],
-        }),
-      )
-      .mockReturnValueOnce(
-        makeAnthropicStream(['TSLA news is positive.'], {
-          stop_reason: 'end_turn',
-          content: [{ type: 'text', text: 'TSLA news is positive.' }],
-        }),
-      );
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'TSLA news?' });
-    const events = parseSSE(res.text);
-    const types = events.map((e) => e.type);
-
-    expect(types).toContain('tool_start');
-    expect(types).toContain('tool_done');
-    expect(events.find((e) => e.type === 'tool_start')).toMatchObject({ name: 'get_company_news' });
-    expect(mockCallTool).toHaveBeenCalledWith('get_company_news', { symbol: 'TSLA' });
-    expect(events.at(-1)).toMatchObject({ type: 'done' });
-  });
-
-  it('wraps callTool error as is_error tool_result and continues', async () => {
-    mockCallTool.mockRejectedValueOnce(new Error('Finnhub rate limit'));
-
-    mockAnthropicStream
-      .mockReturnValueOnce(
-        makeAnthropicStream([], {
-          stop_reason: 'tool_use',
-          content: [
-            { type: 'tool_use', id: 'tu_err', name: 'get_company_news', input: { symbol: 'X' } },
-          ],
-        }),
-      )
-      .mockReturnValueOnce(
-        makeAnthropicStream(['Could not fetch.'], {
-          stop_reason: 'end_turn',
-          content: [{ type: 'text', text: 'Could not fetch.' }],
-        }),
-      );
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'X news?' });
-
-    // Error tool result must be passed in the second LLM call
-    const secondCallMessages: any[] = mockAnthropicStream.mock.calls[1][0].messages;
-    const toolResultMsg = secondCallMessages.find(
-      (m: any) => Array.isArray(m.content) && m.content.some((b: any) => b.type === 'tool_result'),
-    );
-    expect(toolResultMsg).toBeDefined();
-    const toolResult = toolResultMsg.content.find((b: any) => b.type === 'tool_result');
-    expect(toolResult.is_error).toBe(true);
-    expect(toolResult.content).toContain('Error');
-
-    // Stream terminates normally
-    const events = parseSSE(res.text);
-    expect(events.at(-1)).toMatchObject({ type: 'done' });
+    const names = (currentModel.doStreamCalls[0].tools ?? []).map((t) => t.name);
+    expect(names).toEqual(['get_stock_fundamentals', 'store_analysis']);
   });
 });
 
 describe('POST /api/chat — error handling (no stall guarantee)', () => {
+  const failingModel = (error: unknown) =>
+    new MockLanguageModelV4({ doStream: async () => { throw error; } });
+
   it('sends error event when LLM API throws — stream does not hang', async () => {
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockRejectedValue(new Error('Rate limit exceeded'));
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
+    currentModel = failingModel(new Error('Rate limit exceeded'));
+    const events = parseSSE((await post({ message: 'test' })).text);
     expect(events.some((e) => e.type === 'error')).toBe(true);
   });
 
   it('sends a friendly message (not the raw error) when the provider is out of credits', async () => {
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockRejectedValue(Object.assign(new Error('402 status code (no body)'), { status: 402 }));
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const errorEvent = parseSSE(res.text).find((e) => e.type === 'error');
+    currentModel = failingModel(
+      new APICallError({
+        message: '402 status code (no body)',
+        url: 'https://x',
+        requestBodyValues: {},
+        statusCode: 402,
+        isRetryable: false,
+      }),
+    );
+    const errorEvent = parseSSE((await post({ message: 'test' })).text).find((e) => e.type === 'error');
 
     expect(errorEvent?.message).toContain('out of credits');
     expect(errorEvent?.message).not.toContain('402 status code');
   });
 
-  it('sends error event when getMCPManager rejects — stream does not hang', async () => {
-    process.env.MODEL = 'gpt-4o';
+  it('sends error event when the MCP manager rejects — stream does not hang', async () => {
     mockGetMCPManager.mockRejectedValue(new Error('MCP servers unavailable'));
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
+    const events = parseSSE((await post({ message: 'test' })).text);
     expect(events.some((e) => e.type === 'error')).toBe(true);
   });
 
-  it('stream always ends with done or error — never leaves frontend in streaming=true', async () => {
-    // This is the core anti-stall regression test.
+  it('stream always ends with done or error', async () => {
     // The frontend only clears streaming=true when it receives 'done' or 'error'.
-    // If neither arrives the UI is permanently locked in "Thinking..." state.
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockRejectedValue(new Error('Network failure'));
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-
-    const terminates = events.some((e) => e.type === 'done' || e.type === 'error');
-    expect(terminates).toBe(true);
+    currentModel = failingModel(new Error('Network failure'));
+    const events = parseSSE((await post({ message: 'test' })).text);
+    expect(['done', 'error']).toContain(events.at(-1)?.type);
   });
 
   it('error event includes a human-readable message', async () => {
-    process.env.MODEL = 'gpt-4o';
-    mockOpenAICreate.mockRejectedValue(new Error('503 Service Unavailable'));
-
-    const res = await request(createApp()).post('/api/chat').send({ message: 'test' });
-    const events = parseSSE(res.text);
-    const errorEvent = events.find((e) => e.type === 'error') as any;
+    currentModel = failingModel(new Error('503 Service Unavailable'));
+    const errorEvent = parseSSE((await post({ message: 'test' })).text).find((e) => e.type === 'error') as any;
 
     expect(typeof errorEvent?.message).toBe('string');
     expect(errorEvent.message.length).toBeGreaterThan(0);
