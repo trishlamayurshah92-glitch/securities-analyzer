@@ -1,23 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ToolTimeoutError } from '../lib/errors.js';
-
-function isNetworkError(e: unknown): boolean {
-  const err = e as { code?: string; message?: string };
-  return err?.code === 'ECONNRESET' || (err?.message ?? '').includes('fetch failed');
-}
-
-async function withRetry<T>(fn: () => Promise<T>, retries = 1, delayMs = 500): Promise<T> {
-  try {
-    return await fn();
-  } catch (e) {
-    if (retries > 0 && isNetworkError(e)) {
-      await new Promise((r) => setTimeout(r, delayMs));
-      return withRetry(fn, retries - 1, delayMs);
-    }
-    throw e;
-  }
-}
+import { callWithTimeout } from '../lib/tool-call.js';
 
 interface ToolInfo {
   name: string;
@@ -90,10 +73,7 @@ export class MCPClientManager {
     args: Record<string, unknown>,
     timeoutMs: number,
   ): Promise<string> {
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new ToolTimeoutError(`Tool "${name}" timed out after ${timeoutMs}ms`)), timeoutMs),
-    );
-    return withRetry(() => Promise.race([this.callTool(name, args), timeout]));
+    return callWithTimeout(name, () => this.callTool(name, args), timeoutMs);
   }
 
   async cleanup(): Promise<void> {
