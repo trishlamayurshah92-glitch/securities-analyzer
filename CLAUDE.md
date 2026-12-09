@@ -37,13 +37,13 @@ npx vitest run --reporter=verbose -t "pattern"
 
 ## Architecture
 
-TypeScript/Node.js monorepo using npm workspaces. An LLM orchestrator calls MCP servers as tools to gather data, then produces a synthesized report.
+TypeScript/Node.js monorepo using npm workspaces. An LLM agent calls in-process tools to gather data, then produces a synthesized report. Chat uses the same engine and tools.
 
 ### Monorepo structure
 
 ```
 packages/shared/    — @stockwatch/shared: Zod schemas + inferred types
-packages/server/    — @stockwatch/server: Express API + MCP servers + orchestrator + CLI
+packages/server/    — @stockwatch/server: Express API + LLM engine + tools + orchestrator + CLI (+ optional MCP servers)
 frontend/           — React + TypeScript + Tailwind CSS + Vite
 ```
 
@@ -51,15 +51,24 @@ frontend/           — React + TypeScript + Tailwind CSS + Vite
 
 ```
 CLI (cli/) or Web API (web/) → AnalysisService (services/) → StockAnalysisOrchestrator (agent/)
-    → MCPClientManager connects to 3 MCP servers via stdio:
-        1. news-server.ts (Finnhub REST API) — company/market news
-        2. fundamentals-server.ts (yahoo-finance2) — price, fundamentals, analyst recs
-        3. history-server.ts (Pinecone) — RAG over past analyses
-    → shared LLM engine (llm/, Vercel AI SDK) runs the tool loop until done
+    → shared LLM engine (llm/, Vercel AI SDK) runs the tool loop until done, calling in-process tools (tools/):
+        1. tools/news.ts (Finnhub REST API) — company/market news
+        2. tools/fundamentals.ts (yahoo-finance2) — price, fundamentals, analyst recs
+        3. tools/history.ts (pgvector via lib/vector-store.ts) — past analyses for the signed-in user
     → Final report returned as markdown string
+Chat (web/routes/chat.ts) → streamAgent with the same tools → SSE to the browser
 ```
 
-**Important**: MCP servers are launched as compiled JS child processes (`dist/servers/*.js`). You must run `npm run build` before `npm run dev` or `npm run cli`. The build script also runs `prisma generate` to update the Prisma client.
+**Important**: you must run `npm run build` before `npm run dev` or `npm run cli` (both run compiled JS from `dist/`). The build script also runs `prisma generate` to update the Prisma client.
+
+### Tools (`packages/server/src/tools/`)
+
+Each tool is an `AppTool` (`tools/types.ts`): name, description, Zod `inputSchema`, Zod `outputSchema` (describes the returned object; not enforced at runtime) and `execute(input, ctx)`, where `ctx.userId` scopes the history tools to one user. `tools/index.ts` exports `allTools` (8 tools):
+- **news**: `get_company_news`, `get_market_news`
+- **fundamentals**: `get_stock_fundamentals`, `get_price_history`, `get_analyst_recommendations`
+- **history**: `search_history`, `store_analysis`, `get_sentiment_trend`
+
+Analysis hides `store_analysis`; chat has all 8.
 
 ### Shared LLM engine (`packages/server/src/llm/`)
 
@@ -73,16 +82,20 @@ Both agents (the analysis orchestrator and the chat route) run on one engine bui
 - `engine.ts`: `runAgent` (analysis, `generateText`) and `streamAgent` (chat, `streamText`).
   - Both run with no automatic retries, one tool at a time, a step limit and an overall timeout.
   - Both map provider failures to `LLMProviderError` and log `llm_run_start` / `llm_run_done` with `engine: ai-sdk`.
-- `tools.ts`: `mcpToolsToAiSdk` wraps the MCP servers' tools as AI SDK tools. Each call has a 30s timeout, and a failing tool returns `Error: ...` to the model.
+- `tools.ts`: `appToolsToAiSdk(tools, { userId, exclude, timeoutMs })` exposes `AppTool`s to the AI SDK.
+  - Input is validated against the Zod schema, with defaults applied.
+  - Each call has a 30s limit with one retry on network errors (`lib/tool-call.ts`).
+  - A tool that throws or times out reaches the model as an error result, and the run continues.
 - The analysis agent adds `submit_stock_analysis` (`agent/tool-schemas.ts`) to capture structured data per stock.
 - Tests use `MockLanguageModelV4` from `ai/test`. AI SDK package versions are pinned exactly.
 
 ### MCP servers
 
-All three servers use `McpServer` + `StdioServerTransport` from `@modelcontextprotocol/sdk`. They are compiled to JS and launched as child processes by `MCPClientManager`. Each server exposes tools that the LLM calls during its agentic loop:
-- **news**: `get_company_news`, `get_market_news`
-- **fundamentals**: `get_stock_fundamentals`, `get_price_history`, `get_analyst_recommendations`
-- **history**: `search_history`, `store_analysis`, `get_sentiment_trend`
+The app does not use MCP itself. `src/servers/{news,fundamentals,history}-server.ts` are thin, optional wrappers for outside MCP clients.
+- They register the same `AppTool`s with `McpServer` + `StdioServerTransport` (`tools/mcp.ts`) and return each result as JSON text.
+- Run one with `node packages/server/dist/servers/news-server.js`.
+- The history server takes its user from `ANALYSIS_USER_ID`.
+- A guard test (`tests/no-mcp-client.test.ts`) keeps `@modelcontextprotocol/sdk` out of everything except `servers/` and `tools/mcp.ts`.
 
 ### Database layer
 
@@ -116,8 +129,9 @@ Uses Vitest. Run with `npm test` from root or `npx vitest run` from `packages/se
 - `packages/shared/src/schemas.ts` — Zod schemas: `NewsArticle`, `StockFundamentals`, `StockAnalysis`, `AnalysisResult`, `Sentiment`, etc.
 - `packages/server/src/agent/prompts.ts` — system prompt defining the LLM's analysis workflow and report format
 - `packages/server/src/agent/orchestrator.ts` — analysis agent (builds the tools and prompt, calls `runAgent`)
-- `packages/server/src/llm/` — shared LLM engine (provider selection, tool loop, MCP tool adapter)
-- `packages/server/src/lib/pinecone.ts` — shared Pinecone helpers (used by MCP history server and Express routes)
+- `packages/server/src/llm/` — shared LLM engine (provider selection, tool loop, tool adapter)
+- `packages/server/src/tools/` — the 8 in-process tools (`allTools`) and the optional MCP wrapper
+- `packages/server/src/lib/vector-store.ts` — pgvector history storage and search (used by the history tools and Express routes)
 - `.env` — API keys and config:
   - `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `FINNHUB_API_KEY`, `PINECONE_API_KEY`
   - `DATABASE_URL` — PostgreSQL connection string (requires `pgvector` extension enabled)

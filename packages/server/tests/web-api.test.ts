@@ -43,10 +43,7 @@ vi.mock('../src/lib/parse-snapshot.js', () => ({
   parseSnapshotsFromReport: vi.fn().mockReturnValue([]),
 }));
 
-// Mock MCP manager and orchestrator (used by analyze route)
-vi.mock('../src/agent/mcp-singleton.js', () => ({
-  getMCPManager: vi.fn().mockResolvedValue({}),
-}));
+// Mock the orchestrator (used by analyze route)
 vi.mock('../src/agent/orchestrator.js', () => ({
   StockAnalysisOrchestrator: vi.fn().mockImplementation(() => ({})),
 }));
