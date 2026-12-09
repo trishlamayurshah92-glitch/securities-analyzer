@@ -369,7 +369,7 @@ model can fetch everything for every stock in one script, which means:
 
 ### Later (separate effort)
 - Embeddings onto the engine (`embed()` / `embedMany()`), with a small adapter so the LangChain `PGVectorStore` retriever can use them.
-- **Existing bug, fix with the embeddings work:** chat's history search (`searchHistoryBroadQuery`) always fails with `relation "analysisembedding" does not exist`, so chat never gets past-analysis context ("context retrieved" is 0). LangChain's `PGVectorStore` doesn't quote `tableName`, so Postgres lowercases it. Likely fix: add `schemaName: 'public'` in `getVectorStore()`, then check that the `userId` metadata filter matches the stored rows. The same happens on `main`. Found at checkpoint C.
+- ~~**Existing bug:** chat's history search (`searchHistoryBroadQuery`) always failed with `relation "analysisembedding" does not exist`.~~ **Fixed** on branch `fix/chat-history-search`: `getVectorStore()` sets `schemaName: 'public'` so LangChain quotes the table name (test: `tests/broad-query.test.ts`).
 - Consider switching Gemini to the native `@ai-sdk/google` provider once there's a way to compare report output.
 
 ## Risks
