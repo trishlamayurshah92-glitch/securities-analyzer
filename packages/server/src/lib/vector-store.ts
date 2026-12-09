@@ -282,6 +282,9 @@ async function getVectorStore(): Promise<PGVectorStore> {
   });
   vectorStoreInstance = new PGVStore(embeddings, {
     pool,
+    // LangChain only quotes the table name when schemaName is set. Unquoted, Postgres would look
+    // for "analysisembedding" (lower case) and every query would fail.
+    schemaName: 'public',
     tableName: 'AnalysisEmbedding',
     columns: {
       idColumnName: 'id',
