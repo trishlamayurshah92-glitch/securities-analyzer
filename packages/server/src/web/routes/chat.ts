@@ -1,10 +1,10 @@
 import { Router } from 'express';
-import { createUserMCPManager } from '../../agent/mcp-singleton.js';
 import { buildChatSystemPrompt } from '../../agent/chat-prompts.js';
 import type { RagContextBlock } from '../../agent/chat-prompts.js';
 import { prisma } from '../../lib/db.js';
 import { searchHistoryBroadQuery } from '../../lib/vector-store.js';
-import { getLanguageModel, isAnthropicModel, mcpToolsToAiSdk, streamAgent } from '../../llm/index.js';
+import { appToolsToAiSdk, getLanguageModel, isAnthropicModel, streamAgent } from '../../llm/index.js';
+import { allTools } from '../../tools/index.js';
 import { LLMProviderError, classifyProviderError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
 
@@ -39,16 +39,13 @@ chatRouter.post('/', asyncHandler(async (req: any, res: any) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  let mcpManager: Awaited<ReturnType<typeof createUserMCPManager>> | undefined;
   try {
     const userId = (req as any).userId as string;
 
-    const [items, mcpManagerResult, ragMatches] = await Promise.all([
+    const [items, ragMatches] = await Promise.all([
       prisma.watchlistItem.findMany({ where: { userId }, select: { symbol: true } }),
-      createUserMCPManager(userId),
       searchHistoryBroadQuery(userId, message, 6),
     ]);
-    mcpManager = mcpManagerResult;
 
     const watchlist = items.map((i) => i.symbol);
 
@@ -80,7 +77,8 @@ chatRouter.post('/', asyncHandler(async (req: any, res: any) => {
         })),
         { role: 'user', content: message },
       ],
-      tools: mcpToolsToAiSdk(mcpManager, { timeoutMs: 30_000 }),
+      // Chat keeps every tool, store_analysis included. userId scopes the history tools.
+      tools: appToolsToAiSdk(allTools, { userId, timeoutMs: 30_000 }),
       maxSteps: 30,
       timeoutMs: 300_000,
       maxOutputTokens: isAnthropicModel(model) ? 4096 : undefined,
@@ -101,6 +99,5 @@ chatRouter.post('/', asyncHandler(async (req: any, res: any) => {
     });
   } finally {
     res.end();
-    await mcpManager?.cleanup();
   }
 }));

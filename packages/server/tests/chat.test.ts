@@ -3,6 +3,7 @@ import express from 'express';
 import request from 'supertest';
 import { APICallError } from 'ai';
 import { MockLanguageModelV4, convertArrayToReadableStream } from 'ai/test';
+import { z } from 'zod';
 
 // ---------------------------------------------------------------------------
 // Module mocks — must be declared before the dynamic import of the route
@@ -17,18 +18,22 @@ vi.mock('../src/agent/chat-prompts.js', () => ({
   buildChatSystemPrompt: vi.fn(() => 'You are a stock assistant.'),
 }));
 
-const mockCallTool = vi.fn();
-const mockGetMCPManager = vi.fn();
-
+// Chat must not start MCP servers any more; this mock lets a test prove it.
+const mockCreateUserMCPManager = vi.fn();
 vi.mock('../src/agent/mcp-singleton.js', () => ({
-  createUserMCPManager: () => mockGetMCPManager(),
-  getMCPManager: () => mockGetMCPManager(),
+  createUserMCPManager: (...args: unknown[]) => mockCreateUserMCPManager(...args),
+  getMCPManager: (...args: unknown[]) => mockCreateUserMCPManager(...args),
 }));
 
+// The in-process tools chat gets. Tests swap the array's contents.
+const fakeTools = vi.hoisted(() => [] as unknown[]);
+vi.mock('../src/tools/index.js', () => ({ allTools: fakeTools }));
+
+const mockFindMany = vi.fn();
 vi.mock('../src/lib/db.js', () => ({
   prisma: {
     watchlistItem: {
-      findMany: vi.fn().mockResolvedValue([]),
+      findMany: (...args: unknown[]) => mockFindMany(...args),
     },
   },
 }));
@@ -59,6 +64,11 @@ const { chatRouter } = await import('../src/web/routes/chat.js');
 function createApp() {
   const app = express();
   app.use(express.json());
+  // Stands in for requireAuth: the signed-in user comes from a test header.
+  app.use((req, _res, next) => {
+    (req as unknown as { userId: string }).userId = req.header('x-test-user') ?? 'user-1';
+    next();
+  });
   app.use('/api/chat', chatRouter);
   return app;
 }
@@ -93,16 +103,24 @@ const textStep = (...deltas: string[]) =>
 const toolStep = (toolName: string, input: object) =>
   streamOf({ type: 'tool-call', toolCallId: 'call-1', toolName, input: JSON.stringify(input) }, finish('tool-calls'));
 
-/** Default MCP manager stub used by most tests. */
-function defaultMCPManager(tools: object[] = []) {
-  return {
-    getAllToolsForClaude: () => tools,
-    callToolWithTimeout: (name: string, args: unknown, timeoutMs: number) => mockCallTool(name, args, timeoutMs),
-    cleanup: vi.fn().mockResolvedValue(undefined),
-  };
-}
+const fundamentalsExecute = vi.fn();
+const fundamentalsTool = {
+  name: 'get_stock_fundamentals',
+  description: 'Get fundamentals',
+  inputSchema: z.object({ symbol: z.string() }),
+  outputSchema: z.object({ price: z.number() }),
+  execute: fundamentalsExecute,
+};
+const storeTool = {
+  name: 'store_analysis',
+  description: 'Store',
+  inputSchema: z.object({}),
+  outputSchema: z.object({}),
+  execute: vi.fn(async () => ({})),
+};
+const useTools = (...tools: unknown[]) => fakeTools.splice(0, fakeTools.length, ...tools);
 
-const post = (body: object) => request(createApp()).post('/api/chat').send(body);
+const post = (body: object, user = 'user-1') => request(createApp()).post('/api/chat').set('x-test-user', user).send(body);
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
@@ -113,7 +131,8 @@ beforeEach(() => {
   delete process.env.MODEL;
   currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
   mockSearchHistory.mockResolvedValue([]);
-  mockGetMCPManager.mockResolvedValue(defaultMCPManager());
+  mockFindMany.mockResolvedValue([]);
+  useTools();
 });
 
 // ---------------------------------------------------------------------------
@@ -230,49 +249,59 @@ describe('POST /api/chat — model selection', () => {
 });
 
 describe('POST /api/chat — tool calls', () => {
-  const TOOL = {
-    name: 'get_stock_fundamentals',
-    description: 'Get fundamentals',
-    input_schema: { type: 'object', properties: { symbol: { type: 'string' } } },
-  };
-
   beforeEach(() => {
-    mockGetMCPManager.mockResolvedValue(defaultMCPManager([TOOL]));
+    useTools(fundamentalsTool);
     currentModel = new MockLanguageModelV4({
       doStream: [toolStep('get_stock_fundamentals', { symbol: 'AAPL' }), textStep('AAPL looks fine')],
     });
   });
 
   it('emits tool_start and tool_done, calls the tool, ends with done', async () => {
-    mockCallTool.mockResolvedValue('{"price":200}');
+    fundamentalsExecute.mockResolvedValue({ price: 200 });
     const events = parseSSE((await post({ message: 'How is AAPL?' })).text);
 
-    expect(mockCallTool).toHaveBeenCalledWith('get_stock_fundamentals', { symbol: 'AAPL' }, 30_000);
+    expect(fundamentalsExecute).toHaveBeenCalledWith({ symbol: 'AAPL' }, { userId: 'user-1' });
     expect(events.map((e) => e.type)).toEqual(['context_retrieved', 'tool_start', 'tool_done', 'token', 'done']);
     expect(events[1]).toEqual({ type: 'tool_start', name: 'get_stock_fundamentals' });
     expect(events[2]).toEqual({ type: 'tool_done', name: 'get_stock_fundamentals' });
   });
 
   it('passes tool result back to LLM in the second call', async () => {
-    mockCallTool.mockResolvedValue('{"price":200}');
+    fundamentalsExecute.mockResolvedValue({ price: 200 });
     await post({ message: 'How is AAPL?' });
 
     expect(currentModel.doStreamCalls).toHaveLength(2);
-    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('{\\"price\\":200}');
+    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('"value":{"price":200}');
   });
 
   it('stream still terminates when the tool throws', async () => {
-    mockCallTool.mockRejectedValue(new Error('upstream down'));
+    fundamentalsExecute.mockRejectedValue(new Error('upstream down'));
     const events = parseSSE((await post({ message: 'How is AAPL?' })).text);
 
     expect(events.some((e) => e.type === 'tool_done')).toBe(true);
-    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('Error: Error: upstream down');
+    expect(JSON.stringify(currentModel.doStreamCalls[1].prompt)).toContain('upstream down');
     expect(events.at(-1)).toMatchObject({ type: 'done' });
   });
 
+  it("passes each request's userId to the tools", async () => {
+    fundamentalsExecute.mockResolvedValue({ price: 1 });
+    await post({ message: 'How is AAPL?' }, 'alice');
+    currentModel = new MockLanguageModelV4({
+      doStream: [toolStep('get_stock_fundamentals', { symbol: 'AAPL' }), textStep('ok')],
+    });
+    await post({ message: 'How is AAPL?' }, 'bob');
+
+    expect(fundamentalsExecute.mock.calls.map((c) => c[1])).toEqual([{ userId: 'alice' }, { userId: 'bob' }]);
+  });
+
+  it('does not start MCP servers', async () => {
+    fundamentalsExecute.mockResolvedValue({ price: 1 });
+    await post({ message: 'How is AAPL?' });
+    expect(mockCreateUserMCPManager).not.toHaveBeenCalled();
+  });
+
   it('chat can use store_analysis', async () => {
-    const store = { name: 'store_analysis', description: 'Store', input_schema: { type: 'object' } };
-    mockGetMCPManager.mockResolvedValue(defaultMCPManager([TOOL, store]));
+    useTools(fundamentalsTool, storeTool);
     currentModel = new MockLanguageModelV4({ doStream: [textStep('ok')] });
     await post({ message: 'hi' });
 
@@ -307,8 +336,8 @@ describe('POST /api/chat — error handling (no stall guarantee)', () => {
     expect(errorEvent?.message).not.toContain('402 status code');
   });
 
-  it('sends error event when the MCP manager rejects — stream does not hang', async () => {
-    mockGetMCPManager.mockRejectedValue(new Error('MCP servers unavailable'));
+  it('sends error event when the watchlist lookup rejects — stream does not hang', async () => {
+    mockFindMany.mockRejectedValue(new Error('database unavailable'));
     const events = parseSSE((await post({ message: 'test' })).text);
     expect(events.some((e) => e.type === 'error')).toBe(true);
   });
