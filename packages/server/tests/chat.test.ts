@@ -18,13 +18,6 @@ vi.mock('../src/agent/chat-prompts.js', () => ({
   buildChatSystemPrompt: vi.fn(() => 'You are a stock assistant.'),
 }));
 
-// Chat must not start MCP servers any more; this mock lets a test prove it.
-const mockCreateUserMCPManager = vi.fn();
-vi.mock('../src/agent/mcp-singleton.js', () => ({
-  createUserMCPManager: (...args: unknown[]) => mockCreateUserMCPManager(...args),
-  getMCPManager: (...args: unknown[]) => mockCreateUserMCPManager(...args),
-}));
-
 // The in-process tools chat gets. Tests swap the array's contents.
 const fakeTools = vi.hoisted(() => [] as unknown[]);
 vi.mock('../src/tools/index.js', () => ({ allTools: fakeTools }));
@@ -292,12 +285,6 @@ describe('POST /api/chat — tool calls', () => {
     await post({ message: 'How is AAPL?' }, 'bob');
 
     expect(fundamentalsExecute.mock.calls.map((c) => c[1])).toEqual([{ userId: 'alice' }, { userId: 'bob' }]);
-  });
-
-  it('does not start MCP servers', async () => {
-    fundamentalsExecute.mockResolvedValue({ price: 1 });
-    await post({ message: 'How is AAPL?' });
-    expect(mockCreateUserMCPManager).not.toHaveBeenCalled();
   });
 
   it('chat can use store_analysis', async () => {

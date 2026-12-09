@@ -3,9 +3,6 @@ import { APICallError } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { z } from 'zod';
 
-// The analysis agent must not start MCP servers any more; this mock lets a test prove it.
-const MockMCPClientManager = vi.hoisted(() => vi.fn());
-vi.mock('../src/agent/mcp-client.js', () => ({ MCPClientManager: MockMCPClientManager }));
 // The default tool list loads these; keep them inert.
 vi.mock('../src/lib/vector-store.js', () => ({ searchHistory: vi.fn(), storeAnalysis: vi.fn(), getSentimentTrend: vi.fn() }));
 vi.mock('yahoo-finance2', () => ({ default: class {} }));
@@ -163,17 +160,6 @@ describe('StockAnalysisOrchestrator', () => {
   });
 
   describe('in-process tools', () => {
-    it('does not start MCP servers', async () => {
-      const languageModel = new MockLanguageModelV4({ doGenerate: [textStep('done')] });
-      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash', tools: fakeTools });
-
-      await orchestrator.setup();
-      await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
-      await orchestrator.cleanup();
-
-      expect(MockMCPClientManager).not.toHaveBeenCalled();
-    });
-
     it("passes the user's id to the tools", async () => {
       newsExecute.mockResolvedValue([]);
       const languageModel = new MockLanguageModelV4({

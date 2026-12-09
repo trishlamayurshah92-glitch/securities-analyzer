@@ -19,7 +19,6 @@ import { newsRouter } from './routes/news.js';
 import { chatRouter } from './routes/chat.js';
 import { searchRouter } from './routes/search.js';
 import { quickfactsRouter } from './routes/quickfacts.js';
-import { getMCPManager } from '../agent/mcp-singleton.js';
 import { logger } from '../lib/logger.js';
 import { requireAuth } from './middleware/auth.js';
 
@@ -63,9 +62,6 @@ app.use((req, res, next) => {
   });
   next();
 });
-
-// Warm up MCP servers at boot (non-blocking)
-getMCPManager().catch((e) => console.error('[mcp-warmup] init failed (non-fatal):', e));
 
 // Serve frontend static files in production
 const frontendDist = resolve(__dirname, '..', '..', '..', '..', 'frontend', 'dist');
