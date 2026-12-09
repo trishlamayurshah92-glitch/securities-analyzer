@@ -10,9 +10,18 @@ describe('Dockerfile', () => {
     expect(existsSync(dockerfilePath)).toBe(true);
   });
 
-  it('uses node:20-alpine', () => {
+  it('uses node:22-alpine for every stage', () => {
     const content = readFileSync(dockerfilePath, 'utf-8');
-    expect(content).toContain('node:20-alpine');
+    const fromLines = content.split('\n').filter((l) => l.startsWith('FROM '));
+    expect(fromLines.length).toBe(2);
+    for (const line of fromLines) {
+      expect(line).toMatch(/^FROM node:22-alpine\b/);
+    }
+  });
+
+  it('root package.json declares node >=22', () => {
+    const pkg = JSON.parse(readFileSync(resolve(PROJECT_ROOT, 'package.json'), 'utf-8'));
+    expect(pkg.engines?.node).toBe('>=22');
   });
 
   it('copies workspace packages', () => {

@@ -5,6 +5,9 @@
     "packages/*",
     "frontend"
   ],
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "npm run build -w @stockwatch/shared && npm run build -w @stockwatch/server",
     "test": "npm run test -w @stockwatch/server",

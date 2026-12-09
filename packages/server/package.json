@@ -10,7 +10,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.52.0",
+    "@ai-sdk/anthropic": "4.0.114",
+    "@ai-sdk/google-vertex": "5.0.154",
+    "@ai-sdk/openai": "4.0.129",
+    "@ai-sdk/openai-compatible": "3.0.99",
     "@google/generative-ai": "^0.24.1",
     "@langchain/community": "^0.3.59",
     "@langchain/core": "^0.3.80",
@@ -19,6 +22,7 @@
     "@prisma/client": "^6.0.0",
     "@stockwatch/shared": "*",
     "@supabase/supabase-js": "^2.98.0",
+    "ai": "7.1.0",
     "chalk": "^5.4.0",
     "commander": "^13.1.0",
     "cors": "^2.8.5",
@@ -28,14 +32,10 @@
     "langchain": "^0.3.37",
     "marked": "^15.0.0",
     "marked-terminal": "^7.3.0",
-    "openai": "^4.85.0",
     "pg": "^8.11.3",
     "yahoo-finance2": "^3.13.0",
     "zod": "^3.24.0",
     "zod-to-json-schema": "^3.25.1"
-  },
-  "optionalDependencies": {
-    "@anthropic-ai/vertex-sdk": "^0.6.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

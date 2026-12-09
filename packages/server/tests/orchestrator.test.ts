@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type Anthropic from '@anthropic-ai/sdk';
-import type OpenAI from 'openai';
+import { APICallError } from 'ai';
+import { MockLanguageModelV4 } from 'ai/test';
 
 // Mock the MCP client manager
-const mockSetup = vi.fn();
 const mockGetAllTools = vi.fn();
 const mockCallTool = vi.fn();
 const mockCleanup = vi.fn();
@@ -21,6 +20,26 @@ vi.mock('../src/agent/mcp-client.js', () => ({
 
 const { StockAnalysisOrchestrator } = await import('../src/agent/orchestrator.js');
 
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+let callId = 0;
+const toolStep = (name: string, input: unknown) => ({
+  content: [{ type: 'tool-call' as const, toolCallId: `c${callId++}`, toolName: name, input: JSON.stringify(input) }],
+  finishReason: { unified: 'tool-calls' as const, raw: 'tool_calls' },
+  usage,
+  warnings: [],
+});
+const textStep = (text: string) => ({
+  content: text ? [{ type: 'text' as const, text }] : [],
+  finishReason: { unified: 'stop' as const, raw: 'stop' },
+  usage,
+  warnings: [],
+});
+const toolResultsSentTo = (model: MockLanguageModelV4, call: number) =>
+  JSON.stringify(model.doGenerateCalls[call].prompt.filter((m) => m.role === 'tool'));
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockGetAllTools.mockReturnValue([
@@ -28,6 +47,11 @@ beforeEach(() => {
       name: 'get_company_news',
       description: 'Get news',
       input_schema: { type: 'object', properties: { symbol: { type: 'string' } } },
+    },
+    {
+      name: 'store_analysis',
+      description: 'Store an analysis',
+      input_schema: { type: 'object', properties: {} },
     },
   ]);
 });
@@ -45,146 +69,81 @@ describe('StockAnalysisOrchestrator', () => {
     });
   });
 
-  describe('Anthropic loop', () => {
+  describe('tool loop', () => {
     it('processes tool calls and returns final text', async () => {
-      const mockCreate = vi.fn()
-        // First call: model wants to use a tool
-        .mockResolvedValueOnce({
-          stop_reason: 'tool_use',
-          content: [
-            { type: 'text', text: 'Let me check the news.' },
-            { type: 'tool_use', id: 'tool_1', name: 'get_company_news', input: { symbol: 'AAPL' } },
-          ],
-        } as unknown as Anthropic.Message)
-        // Second call: model returns final answer
-        .mockResolvedValueOnce({
-          stop_reason: 'end_turn',
-          content: [
-            { type: 'text', text: '# AAPL Analysis\n\nLooks great!' },
-          ],
-        } as unknown as Anthropic.Message);
-
-      const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
       mockCallTool.mockResolvedValue('[{"headline": "Apple hits record"}]');
-
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'claude-sonnet-4-20250514',
+      const languageModel = new MockLanguageModelV4({
+        doGenerate: [toolStep('get_company_news', { symbol: 'AAPL' }), textStep('# AAPL Analysis\n\nLooks great!')],
       });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
 
-      // Skip setup (we don't want to spawn real MCP servers)
       const result = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
       expect(result.report).toBe('# AAPL Analysis\n\nLooks great!');
-      expect(mockCreate).toHaveBeenCalledTimes(2);
       expect(mockCallTool).toHaveBeenCalledWith('get_company_news', { symbol: 'AAPL' });
+      expect(toolResultsSentTo(languageModel, 1)).toContain('Apple hits record');
     });
 
     it('handles tool errors gracefully', async () => {
-      const mockCreate = vi.fn()
-        .mockResolvedValueOnce({
-          stop_reason: 'tool_use',
-          content: [
-            { type: 'tool_use', id: 'tool_1', name: 'get_company_news', input: { symbol: 'BAD' } },
-          ],
-        } as unknown as Anthropic.Message)
-        .mockResolvedValueOnce({
-          stop_reason: 'end_turn',
-          content: [{ type: 'text', text: 'Error handled.' }],
-        } as unknown as Anthropic.Message);
-
-      const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
-      mockCallTool.mockRejectedValue(new Error('API down'));
-
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'claude-sonnet-4-20250514',
+      mockCallTool.mockRejectedValue(new Error('MCP connection failed'));
+      const languageModel = new MockLanguageModelV4({
+        doGenerate: [toolStep('get_company_news', { symbol: 'AAPL' }), textStep('Error handled.')],
       });
-
-      const result = await orchestrator.analyzeWatchlist([{ symbol: 'BAD' }]);
-      expect(result.report).toBe('Error handled.');
-
-      // Verify error was sent back as tool_result
-      const secondCall = mockCreate.mock.calls[1][0];
-      const toolResults = secondCall.messages[secondCall.messages.length - 1].content;
-      expect(toolResults[0].is_error).toBe(true);
-      expect(toolResults[0].content).toContain('Error: API down');
-    });
-  });
-
-  describe('OpenAI loop', () => {
-    it('processes tool calls and returns final text', async () => {
-      const mockCreate = vi.fn()
-        // First call: model wants to use a tool
-        .mockResolvedValueOnce({
-          choices: [{
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [{
-                id: 'call_1',
-                type: 'function',
-                function: { name: 'get_company_news', arguments: '{"symbol":"NVDA"}' },
-              }],
-            },
-          }],
-        })
-        // Second call: model returns final answer
-        .mockResolvedValueOnce({
-          choices: [{
-            message: {
-              role: 'assistant',
-              content: '# NVDA Analysis\n\nAll good!',
-              tool_calls: null,
-            },
-          }],
-        });
-
-      const mockClient = {
-        chat: { completions: { create: mockCreate } },
-      } as unknown as OpenAI;
-      mockCallTool.mockResolvedValue('[{"headline": "NVDA surges"}]');
-
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'gpt-4o-mini',
-      });
-
-      const result = await orchestrator.analyzeWatchlist([{ symbol: 'NVDA' }]);
-
-      expect(result.report).toBe('# NVDA Analysis\n\nAll good!');
-      expect(mockCreate).toHaveBeenCalledTimes(2);
-      expect(mockCallTool).toHaveBeenCalledWith('get_company_news', { symbol: 'NVDA' });
-    });
-
-    it('returns empty string when content is null', async () => {
-      const mockCreate = vi.fn().mockResolvedValueOnce({
-        choices: [{
-          message: { role: 'assistant', content: null, tool_calls: null },
-        }],
-      });
-
-      const mockClient = {
-        chat: { completions: { create: mockCreate } },
-      } as unknown as OpenAI;
-
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'gpt-4o-mini',
-      });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
 
       const result = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
+
+      expect(result.report).toBe('Error handled.');
+      expect(toolResultsSentTo(languageModel, 1)).toContain('Error: Error: MCP connection failed');
+    });
+
+    it('returns empty string when final text is empty', async () => {
+      const languageModel = new MockLanguageModelV4({ doGenerate: [textStep('')] });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
+
+      const result = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
+
       expect(result.report).toBe('');
+    });
+
+    it('does not expose store_analysis to the model', async () => {
+      const languageModel = new MockLanguageModelV4({ doGenerate: [textStep('done')] });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
+
+      await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
+
+      const toolNames = (languageModel.doGenerateCalls[0].tools ?? []).map((t) => t.name);
+      expect(toolNames).toContain('get_company_news');
+      expect(toolNames).toContain('submit_stock_analysis');
+      expect(toolNames).not.toContain('store_analysis');
+    });
+
+    it('sends maxOutputTokens 8192 only for claude models', async () => {
+      const claude = new MockLanguageModelV4({ doGenerate: [textStep('done')] });
+      await new StockAnalysisOrchestrator({ languageModel: claude, model: 'claude-sonnet-4-20250514' })
+        .analyzeWatchlist([{ symbol: 'AAPL' }]);
+      expect(claude.doGenerateCalls[0].maxOutputTokens).toBe(8192);
+
+      const gemini = new MockLanguageModelV4({ doGenerate: [textStep('done')] });
+      await new StockAnalysisOrchestrator({ languageModel: gemini, model: 'gemini-2.5-flash' })
+        .analyzeWatchlist([{ symbol: 'AAPL' }]);
+      expect(gemini.doGenerateCalls[0].maxOutputTokens).toBeUndefined();
     });
   });
 
   describe('LLM provider failures', () => {
-    it('turns a 402 from the OpenAI-compatible endpoint into LLM_QUOTA_EXCEEDED', async () => {
-      const mockCreate = vi.fn().mockRejectedValue(
-        Object.assign(new Error('402 status code (no body)'), { status: 402 }),
-      );
-      const mockClient = { chat: { completions: { create: mockCreate } } } as unknown as OpenAI;
-      const orchestrator = new StockAnalysisOrchestrator({ client: mockClient, model: 'gemini-2.5-flash' });
+    it('turns a 402 from the provider into LLM_QUOTA_EXCEEDED', async () => {
+      const languageModel = new MockLanguageModelV4({
+        doGenerate: async () => {
+          throw new APICallError({
+            message: 'Payment Required',
+            url: 'https://generativelanguage.googleapis.com',
+            requestBodyValues: {},
+            statusCode: 402,
+          });
+        },
+      });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
 
       await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toMatchObject({
         code: 'LLM_QUOTA_EXCEEDED',
@@ -193,12 +152,14 @@ describe('StockAnalysisOrchestrator', () => {
     });
 
     it('rethrows non-provider errors unchanged', async () => {
-      const original = new Error('something else broke');
-      const mockCreate = vi.fn().mockRejectedValue(original);
-      const mockClient = { messages: { create: mockCreate } } as unknown as Anthropic;
-      const orchestrator = new StockAnalysisOrchestrator({ client: mockClient, model: 'claude-sonnet-4-20250514' });
+      const languageModel = new MockLanguageModelV4({
+        doGenerate: async () => {
+          throw new TypeError('Cannot read properties of undefined');
+        },
+      });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
 
-      await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toBe(original);
+      await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toThrow(TypeError);
     });
   });
 
@@ -211,51 +172,28 @@ describe('StockAnalysisOrchestrator', () => {
   });
 
   describe('ToolLoopError', () => {
-    it('throws ToolLoopError after 30 iterations of tool_use', async () => {
-      // Always return tool_use to force infinite loop
-      const mockCreate = vi.fn().mockResolvedValue({
-        stop_reason: 'tool_use',
-        content: [
-          { type: 'tool_use', id: 'tool_x', name: 'get_company_news', input: { symbol: 'AAPL' } },
-        ],
-      } as unknown as import('@anthropic-ai/sdk').Message);
-
-      const mockClient = { messages: { create: mockCreate } } as unknown as import('@anthropic-ai/sdk').default;
+    it('throws ToolLoopError after 30 iterations', async () => {
       mockCallTool.mockResolvedValue('[]');
-
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'claude-sonnet-4-20250514',
+      const languageModel = new MockLanguageModelV4({
+        doGenerate: async () => toolStep('get_company_news', { symbol: 'AAPL' }),
       });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
 
-      await expect(
-        orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]),
-      ).rejects.toThrow('Exceeded maximum tool iterations');
+      await expect(orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }])).rejects.toThrow(
+        'Exceeded maximum tool iterations',
+      );
+      expect(languageModel.doGenerateCalls).toHaveLength(30);
     }, 10000);
   });
 
   describe('multiple symbols', () => {
     it('includes all symbols in user message', async () => {
-      const mockCreate = vi.fn().mockResolvedValue({
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'Report for all stocks.' }],
-      } as unknown as import('@anthropic-ai/sdk').Message);
+      const languageModel = new MockLanguageModelV4({ doGenerate: [textStep('Report for all stocks.')] });
+      const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
 
-      const mockClient = { messages: { create: mockCreate } } as unknown as import('@anthropic-ai/sdk').default;
+      await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }, { symbol: 'NVDA' }, { symbol: 'TSLA' }]);
 
-      const orchestrator = new StockAnalysisOrchestrator({
-        client: mockClient,
-        model: 'claude-sonnet-4-20250514',
-      });
-
-      await orchestrator.analyzeWatchlist([
-        { symbol: 'AAPL' },
-        { symbol: 'NVDA' },
-        { symbol: 'TSLA' },
-      ]);
-
-      const firstCall = mockCreate.mock.calls[0][0];
-      const userMessage = firstCall.messages[0].content as string;
+      const userMessage = JSON.stringify(languageModel.doGenerateCalls[0].prompt.find((m) => m.role === 'user'));
       expect(userMessage).toContain('AAPL');
       expect(userMessage).toContain('NVDA');
       expect(userMessage).toContain('TSLA');
