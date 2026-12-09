@@ -1,19 +1,15 @@
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
 import 'dotenv/config';
 import type { LanguageModel } from 'ai';
-import { MCPClientManager } from './mcp-client.js';
 import { SYSTEM_PROMPT } from './prompts.js';
 import { createSubmitStockAnalysisTool } from './tool-schemas.js';
-import { getLanguageModel, isAnthropicModel, mcpToolsToAiSdk, runAgent } from '../llm/index.js';
+import { allTools, type AnyAppTool } from '../tools/index.js';
+import { appToolsToAiSdk, getLanguageModel, isAnthropicModel, runAgent } from '../llm/index.js';
 
 const MAX_TOOL_ITERATIONS = 30;
 const TOOL_TIMEOUT_MS = 30_000;
 const OVERALL_TIMEOUT_MS = 10 * 60 * 1000;
 const ANTHROPIC_MAX_OUTPUT_TOKENS = 8192;
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const SERVERS_DIR = join(__dirname, '..', 'servers');
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 
 function getModel(): string {
@@ -23,42 +19,26 @@ function getModel(): string {
 export class StockAnalysisOrchestrator {
   model: string;
   private languageModel: LanguageModel | null;
-  private mcpManager: MCPClientManager;
-  private externalManager: boolean;
+  private tools: AnyAppTool[];
   private userId: string;
   private structuredPayloads = new Map<string, unknown>();
 
   constructor(options?: {
     languageModel?: LanguageModel;
-    mcpManager?: MCPClientManager;
+    /** The tools the agent may call; defaults to every in-process tool. */
+    tools?: AnyAppTool[];
     model?: string;
     userId?: string;
   }) {
     this.model = options?.model ?? getModel();
     this.languageModel = options?.languageModel ?? null;
-    this.externalManager = options?.mcpManager !== undefined;
-    this.mcpManager = options?.mcpManager ?? new MCPClientManager();
+    this.tools = options?.tools ?? allTools;
     this.userId = options?.userId ?? '';
   }
 
+  /** Resolves the language model. The tools run in-process, so there is nothing else to start. */
   async setup(): Promise<void> {
     this.languageModel ??= getLanguageModel(this.model);
-
-    if (!this.mcpManager.isConnected()) {
-      const env = { ...process.env } as Record<string, string>;
-      if (this.userId) {
-        env.ANALYSIS_USER_ID = this.userId;
-      }
-      await this.mcpManager.connectServer(
-        'news', 'node', [join(SERVERS_DIR, 'news-server.js')], env,
-      );
-      await this.mcpManager.connectServer(
-        'fundamentals', 'node', [join(SERVERS_DIR, 'fundamentals-server.js')], env,
-      );
-      await this.mcpManager.connectServer(
-        'history', 'node', [join(SERVERS_DIR, 'history-server.js')], env,
-      );
-    }
   }
 
   async analyzeWatchlist(watchlist: Array<{ symbol: string }>): Promise<{ report: string; structuredPayloads: Map<string, unknown> }> {
@@ -67,8 +47,9 @@ export class StockAnalysisOrchestrator {
 
     let iteration = 0;
     const tools = {
-      ...mcpToolsToAiSdk(this.mcpManager, {
-        exclude: ['store_analysis', 'submit_stock_analysis'],
+      ...appToolsToAiSdk(this.tools, {
+        userId: this.userId,
+        exclude: ['store_analysis'],
         timeoutMs: TOOL_TIMEOUT_MS,
         getIteration: () => iteration,
       }),
@@ -101,10 +82,6 @@ export class StockAnalysisOrchestrator {
     return { report: text, structuredPayloads: this.structuredPayloads };
   }
 
-  async cleanup(): Promise<void> {
-    // Don't clean up externally-provided managers (e.g. persistent singleton)
-    if (!this.externalManager) {
-      await this.mcpManager.cleanup();
-    }
-  }
+  /** Kept for callers; nothing to release now that no MCP servers are started. */
+  async cleanup(): Promise<void> {}
 }

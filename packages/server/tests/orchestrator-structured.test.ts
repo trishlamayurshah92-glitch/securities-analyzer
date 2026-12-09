@@ -1,25 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock the MCP client manager
-const mockGetAllTools = vi.fn();
-const mockCallTool = vi.fn();
-const mockCleanup = vi.fn();
-const mockConnectServer = vi.fn();
-
-vi.mock('../src/agent/mcp-client.js', () => ({
-  MCPClientManager: vi.fn().mockImplementation(() => ({
-    connectServer: mockConnectServer,
-    getAllToolsForClaude: mockGetAllTools,
-    callTool: mockCallTool,
-    callToolWithTimeout: (name: string, args: Record<string, unknown>) => mockCallTool(name, args),
-    cleanup: mockCleanup,
-    isConnected: () => true,
-  })),
-}));
-
 import { MockLanguageModelV4 } from 'ai/test';
+import { z } from 'zod';
+import { defineTool } from '../src/tools/types.js';
 
 const { StockAnalysisOrchestrator } = await import('../src/agent/orchestrator.js');
+
+const newsExecute = vi.fn();
+const fakeTools = [
+  defineTool({
+    name: 'get_company_news',
+    description: 'Get news',
+    inputSchema: z.object({ symbol: z.string() }),
+    outputSchema: z.array(z.unknown()),
+    execute: newsExecute,
+  }),
+];
 
 const validPayload = {
   schemaVersion: 1,
@@ -49,13 +45,6 @@ const validPayload = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mockGetAllTools.mockReturnValue([
-    {
-      name: 'get_company_news',
-      description: 'Get news',
-      input_schema: { type: 'object', properties: { symbol: { type: 'string' } } },
-    },
-  ]);
 });
 
 const usage = {
@@ -80,7 +69,7 @@ describe('Orchestrator structured analysis', () => {
     const languageModel = new MockLanguageModelV4({
       doGenerate: [submitStep('tool_struct_1', validPayload), textStep('### AAPL - Apple Inc.\n\n**Sentiment:** Bullish')],
     });
-    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514', tools: fakeTools });
 
     const { report, structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
@@ -91,15 +80,15 @@ describe('Orchestrator structured analysis', () => {
     expect(data.beta).toBe(1.29);
   });
 
-  it('returns {"status":"ok"} to the model and does not call MCP for submit_stock_analysis', async () => {
+  it('returns {"status":"ok"} to the model and does not call any app tool for submit_stock_analysis', async () => {
     const languageModel = new MockLanguageModelV4({
       doGenerate: [submitStep('tool_struct_2', validPayload), textStep('Done.')],
     });
-    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash', tools: fakeTools });
 
     await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
-    expect(mockCallTool).not.toHaveBeenCalledWith('submit_stock_analysis', expect.anything());
+    expect(newsExecute).not.toHaveBeenCalled();
     const toolMessages = languageModel.doGenerateCalls[1].prompt.filter((m) => m.role === 'tool');
     const results = toolMessages.flatMap((m) => m.content as Array<{ toolCallId: string; output: { value: unknown } }>);
     expect(results[0].toolCallId).toBe('tool_struct_2');
@@ -111,7 +100,7 @@ describe('Orchestrator structured analysis', () => {
     const languageModel = new MockLanguageModelV4({
       doGenerate: [submitStep('tool_struct_3', invalidPayload), textStep('Done.')],
     });
-    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514' });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'claude-sonnet-4-20250514', tools: fakeTools });
 
     const { structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
@@ -127,7 +116,7 @@ describe('Orchestrator structured analysis', () => {
         textStep('Done.'),
       ],
     });
-    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash' });
+    const orchestrator = new StockAnalysisOrchestrator({ languageModel, model: 'gemini-2.5-flash', tools: fakeTools });
 
     const { structuredPayloads } = await orchestrator.analyzeWatchlist([{ symbol: 'AAPL' }]);
 
